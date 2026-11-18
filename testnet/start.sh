@@ -16,7 +16,7 @@ AUTH=127.0.0.1:9000; SOCKS=127.0.0.1:9050
 launch() { local log=$1; shift; nohup "$@" >"$W/logs/$log.log" 2>&1 < /dev/null & echo $! >> "$W/pids"; }
 relay() { local role=$1 n=$2 ip=$3 port=$4; shift 4
   launch "$n" "$R" "$role" --bind "$ip:$port" --identity-file "$W/keys/$n.key" --allow-private-extend \
-    --authority "$AUTH" --allow-unpinned-authority --publish-interval 600 --name "$n" "$@"; }
+    --authority "$AUTH" --allow-unpinned-authority --publish-interval "${PUBLISH_INTERVAL:-600}" --name "$n" "$@"; }
 wait_for() { local f=$1 pat=$2 i; for i in $(seq 1 60); do grep -q -- "$pat" "$f" 2>/dev/null && return 0; sleep 0.5; done; return 1; }
 
 launch auth "$A" authority --bind "$AUTH" --identity-file "$W/keys/auth.key" --allow-open-authority --allow-private-extend --name auth

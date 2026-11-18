@@ -1415,6 +1415,61 @@ fn no_vote_authorities() -> &'static Mutex<HashSet<Addr>> {
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// How many times [`fetch_relay_directory`] re-fetches the vote and descriptors when the vote lists
+/// relays whose descriptors no longer match (a relay republished between the two fetches).
+const DIRECTORY_FETCH_RETRIES: usize = 3;
+/// Pause before each such re-fetch, so a relay that is republishing in a burst can settle.
+const DIRECTORY_FETCH_RETRY_PAUSE: Duration = Duration::from_millis(400);
+
+/// Ask every authority for its signed vote, one thread each. An authority that gives no usable vote
+/// is skipped.
+fn fetch_votes(addresses: &[Addr], trusted: &Option<Vec<[u8; KEY_LEN]>>) -> Vec<Vote> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = addresses
+            .iter()
+            .map(|addr| {
+                let trusted = trusted.clone();
+                scope.spawn(move || -> Option<Vote> {
+                    let reply = dir_round_trip(addr, trusted.clone(), &encode_vote_request()).ok()?;
+                    let ops = Ed25519Ops::real();
+                    let trust = match &trusted {
+                        Some(keys) => Trusted::Keys(keys.as_slice()),
+                        None => Trusted::AllowAnySigner,
+                    };
+                    decode_vote(&reply, trust, now, |pk, sig, msg| (ops.verify)(pk, msg, sig)).ok()
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
+}
+
+/// Fetch relay descriptors from the voting authorities in turn, until every relay a quorum of `votes`
+/// agrees on has a vote-matching descriptor (normally the first fetch does it).
+fn fetch_descriptor_pool(
+    addresses: &[Addr],
+    trusted: &Option<Vec<[u8; KEY_LEN]>>,
+    votes: &[Vote],
+    quorum: usize,
+) -> Vec<RelayDescriptor> {
+    let mut pool: Vec<RelayDescriptor> = Vec::new();
+    for addr in addresses {
+        match dir_round_trip(addr, trusted.clone(), &encode_fetch_request_default())
+            .map_err(|e| e.to_string())
+            .and_then(|reply| decode_fetch_reply(&reply).map_err(|e| e.to_string()))
+        {
+            Ok(fetched) => pool.extend(fetched),
+            Err(_) => continue,
+        }
+        match missing_identities(votes, quorum, &pool) {
+            Ok(missing) if missing.is_empty() => break,
+            _ => continue,
+        }
+    }
+    pool
+}
+
 /// Fetch the current live relay set from one or more directory authorities
 /// into a fresh, local [`Directory`], verified against a quorum of signed
 /// votes.
@@ -1466,28 +1521,7 @@ pub fn fetch_relay_directory(addresses: &[Addr], trusted: Option<Vec<[u8; KEY_LE
     let quorum = default_quorum(addresses.len() as i64) as usize;
     let skip_vote = addresses.len() == 1 && no_vote_authorities().lock().unwrap().contains(&addresses[0]);
 
-    let mut votes: Vec<Vote> = Vec::new();
-    if !skip_vote {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-        votes = std::thread::scope(|scope| {
-            let handles: Vec<_> = addresses
-                .iter()
-                .map(|addr| {
-                    let trusted = trusted.clone();
-                    scope.spawn(move || -> Option<Vote> {
-                        let reply = dir_round_trip(addr, trusted.clone(), &encode_vote_request()).ok()?;
-                        let ops = Ed25519Ops::real();
-                        let trust = match &trusted {
-                            Some(keys) => Trusted::Keys(keys.as_slice()),
-                            None => Trusted::AllowAnySigner,
-                        };
-                        decode_vote(&reply, trust, now, |pk, sig, msg| (ops.verify)(pk, msg, sig)).ok()
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-        });
-    }
+    let mut votes: Vec<Vote> = if skip_vote { Vec::new() } else { fetch_votes(addresses, &trusted) };
 
     let (descriptors, measured, verified_subnets): (Vec<RelayDescriptor>, BTreeMap<[u8; KEY_LEN], u64>, BTreeMap<[u8; KEY_LEN], SubnetKey>) = if !votes.is_empty() || addresses.len() > 1 {
         let distinct_authorities: HashSet<[u8; KEY_LEN]> = votes.iter().map(|v| v.authority).collect();
@@ -1497,26 +1531,32 @@ pub fn fetch_relay_directory(addresses: &[Addr], trusted: Option<Vec<[u8; KEY_LE
                 distinct_authorities.len()
             )));
         }
-        // Descriptors are fetched once, from the voting authorities in
-        // turn, until every relay a quorum agreed on is covered (normally
-        // the first fetch does it). Each one is checked against the
-        // votes' digests, so the authority that serves them can't
-        // substitute its own.
-        let mut pool: Vec<RelayDescriptor> = Vec::new();
-        for addr in addresses {
-            match dir_round_trip(addr, trusted.clone(), &encode_fetch_request_default())
-                .map_err(|e| e.to_string())
-                .and_then(|reply| decode_fetch_reply(&reply).map_err(|e| e.to_string()))
-            {
-                Ok(fetched) => pool.extend(fetched),
-                Err(_) => continue,
+        // Descriptors are fetched from the voting authorities in turn, until every relay a
+        // quorum agreed on is covered (normally the first fetch does it). Each one is checked
+        // against the votes' digests, so the authority that serves them can't substitute its own.
+        //
+        // A relay that republishes between the vote and the descriptor fetch gets a new
+        // descriptor whose digest the (older) vote does not list, so it would be dropped and the
+        // result would be a shortened relay list. When the vote lists relays no fetched
+        // descriptor matches, fetch a fresh vote and the descriptors again (bounded, with a
+        // short pause) so both come from the same moment.
+        let mut attempt = 0;
+        loop {
+            let pool = fetch_descriptor_pool(addresses, &trusted, &votes, quorum);
+            let unmatched = missing_identities(&votes, quorum, &pool).map(|m| m.len()).unwrap_or(0);
+            if unmatched == 0 || attempt >= DIRECTORY_FETCH_RETRIES {
+                break compute_consensus(&votes, quorum, &pool).map_err(|e| DirectoryError::Generic(e.to_string()))?;
             }
-            match missing_identities(&votes, quorum, &pool) {
-                Ok(missing) if missing.is_empty() => break,
-                _ => continue,
+            attempt += 1;
+            std::thread::sleep(DIRECTORY_FETCH_RETRY_PAUSE);
+            let fresh = fetch_votes(addresses, &trusted);
+            let distinct: HashSet<[u8; KEY_LEN]> = fresh.iter().map(|v| v.authority).collect();
+            if distinct.len() < quorum {
+                // The refetch lost a quorum; keep the votes we had rather than fail a fetch that worked.
+                continue;
             }
+            votes = fresh;
         }
-        compute_consensus(&votes, quorum, &pool).map_err(|e| DirectoryError::Generic(e.to_string()))?
     } else {
         // A single authority that doesn't speak VOTE yet (an older build,
         // or one we already know doesn't implement it -- see

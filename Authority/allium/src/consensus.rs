@@ -676,6 +676,32 @@ mod tests {
         assert!(!missing2.contains(&target.identity_public));
     }
 
+    /// The vote/descriptor race: a relay that republishes after the vote is taken has a new
+    /// descriptor whose digest the vote does not list. `compute_consensus` must then leave it out
+    /// (it cannot be vouched for), `missing_identities` must report it (that is what makes the
+    /// directory fetch go round again), and a vote taken after the republish must cover it.
+    #[test]
+    fn test_republished_relay_is_missing_until_a_fresh_vote() {
+        let k = id_from(21);
+        let old = relay("10.0.0.21", k, 1000.0);
+        let republished = relay("10.0.0.21", k, 1060.0);
+        assert_ne!(descriptor_digest(&old), descriptor_digest(&republished), "a republish must change the digest");
+        let auth = id_from(30);
+
+        // Vote taken before the republish, descriptors fetched after it.
+        let stale = vec![vote(auth, vec![(old.clone(), 0)])];
+        let pool = [republished.clone()];
+        let (kept, _, _) = compute_consensus(&stale, 1, &pool).unwrap();
+        assert!(kept.is_empty(), "a descriptor the vote does not list must not be accepted");
+        assert!(missing_identities(&stale, 1, &pool).unwrap().contains(&k));
+
+        // A fresh vote, taken after the republish, lists the new digest.
+        let fresh = vec![vote(auth, vec![(republished.clone(), 0)])];
+        let (kept, _, _) = compute_consensus(&fresh, 1, &pool).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(missing_identities(&fresh, 1, &pool).unwrap().is_empty());
+    }
+
     #[test]
     fn test_short_vote_reply_does_not_panic() {
         for len in 0..=(5 + SIG_LEN) {

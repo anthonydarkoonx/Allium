@@ -31,7 +31,6 @@ This file records what is fixed and what is still open from the internal review 
 These are known and not fixed in this release.
 
 **Directory and network**
-- **Vote/descriptor fetch race.** A client fetches the vote, then the descriptors, and drops any descriptor whose digest no longer matches the vote. A relay that republishes between the two fetches is dropped, so a fetch can return a shortened relay list. It is rare at the default 1200 s republish interval, and I found no mitigation in the code.
 - **Relay start-up.** The first publish to the authority sometimes times out (about 2 in 100 relay starts on a loopback network); the cause is unknown. The end-to-end scripts restart a relay once to work around it.
 - **Extend timeouts under load.** A circuit occasionally gets no EXTENDED reply from the next hop. A client started right after the relays can also fail to extend to an exit; `testnet/start.sh` waits to avoid this.
 - **No proof of work** on hidden-service publishes or introductions (#8, #10).
@@ -55,6 +54,7 @@ These are known and not fixed in this release.
 
 ## Changes since the review reports
 
+- **Vote/descriptor fetch race: fixed** (Client, Relays and Authority libraries). A client or relay took a signed vote, then fetched descriptors, and dropped any relay that republished in between (its new descriptor no longer matched the vote's digest), so it could work from a shortened relay list. `fetch_relay_directory` now notices when the vote lists relays with no matching descriptor and fetches a fresh vote and the descriptors again (up to 3 times, 400 ms apart); if some still do not match it logs that and continues without them. Measured on the loopback testnet with six relays republishing every 2 s: before, 6 of 60 fetches (10%) returned a short list (5 or 4 relays instead of 6); after, 60 of 60 returned all 6, for the client alone and for the new relays and client together. A regression test pins the property the retry relies on (a republished relay is reported missing until a fresh vote lists its new digest). Loopback only; not measured on a real network.
 - Dependency advisories found by `cargo audit` and fixed: `ctutils` 0.4.2 → 0.4.8 (RUSTSEC-2026-0385, Client) and `tokio` 1.53.1 → 1.54.1 (RUSTSEC-2026-0386, Relays and Authority).
 - `#![forbid(unsafe_code)]` on the Authority and Relays crates; the Client's only non-trivial `unsafe` block (`owned_circuit.rs`) was removed. Three `libc` calls remain in the Client's CLI binary.
 - A dependency-free fuzz test of the wire decoders in all three crates (`tests/fuzz_decoders.rs`), including the signed-vote parser.

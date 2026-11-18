@@ -106,6 +106,8 @@ curl --socks5-hostname 127.0.0.1:9050 http://example.com
 
 `stop.sh` sends SIGTERM to everything it started, waits up to 15 seconds, and only then force-kills stragglers. A normal shutdown takes a few seconds.
 
+Set `PUBLISH_INTERVAL=2 ./testnet/start.sh` to make the relays republish every 2 seconds instead of every 600; that is a quick way to stress the directory code.
+
 Logs, identity keys and the pid list go in `testnet/logs/`, `testnet/keys/` and `testnet/pids`. All three are git-ignored.
 
 The testnet uses demo settings: `--allow-open-authority`, `--allow-private-extend` (relays are allowed to address each other on loopback), `--allow-unpinned-authority` and `--min-guard-age 0`. Do not copy them into a real deployment.
@@ -689,7 +691,7 @@ What it does not give you:
 - **Anonymity depends on network size.** A handful of relays run by one person offers almost none.
 - **An open authority is not secure.** `--allow-open-authority` lets any relay register.
 - **Operational leaks are yours to avoid.** Applications can reveal who you are on their own (cookies, logins, DNS if you do not use hostname mode, browser fingerprints).
-- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, a vote/descriptor fetch race, broken multi-worker relays, and Relays/Authority dependencies that are not vendored. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
+- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, broken multi-worker relays, and Relays/Authority dependencies that are not vendored. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
 - **Cryptography is unaudited.** The primitives come from the RustCrypto family and the post-quantum KEM from the in-tree `mlkem` module, but how they are combined has had no external review.
 
 Report security problems privately to the repository owner.

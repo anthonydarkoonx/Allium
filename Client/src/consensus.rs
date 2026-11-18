@@ -778,6 +778,41 @@ mod tests {
         assert!(missing2.is_empty());
     }
 
+    /// The vote/descriptor race: a relay that republishes after the vote is taken has a new
+    /// descriptor whose digest the vote does not list. `compute_consensus` must then leave it out
+    /// (it cannot be vouched for), `missing_identities` must report it (that is what makes the
+    /// client fetch again), and a vote taken after the republish must cover it.
+    #[test]
+    fn a_relay_republished_after_the_vote_is_reported_missing_until_a_fresh_vote() {
+        let identity_priv = [11u8; 32];
+        let old = make_descriptor(&identity_priv, 1000.0, "198.51.100.11");
+        let republished = make_descriptor(&identity_priv, 1060.0, "198.51.100.11");
+        let old_digest = descriptor_digest(&old).unwrap().to_vec();
+        let new_digest = descriptor_digest(&republished).unwrap().to_vec();
+        assert_ne!(old_digest, new_digest, "a republish must change the digest, or there is no race");
+
+        let auths: Vec<Vec<u8>> = authority_keys(1).iter().map(authority_pubkey).collect();
+        let vote_with = |digest: &Vec<u8>| Vote {
+            authority: auths[0].clone(),
+            valid_after: 1000.0,
+            valid_until: 2000.0,
+            entries: vec![(old.identity_public.clone(), digest.clone(), 0, None)],
+        };
+
+        // Vote taken before the republish, descriptors fetched after it.
+        let stale = [vote_with(&old_digest)];
+        let pool = [republished.clone()];
+        let (kept, _, _) = compute_consensus(&stale, 1, &pool).unwrap();
+        assert!(kept.is_empty(), "a descriptor the vote does not list must not be accepted");
+        assert!(missing_identities(&stale, 1, &pool).unwrap().contains(&old.identity_public));
+
+        // A fresh vote, taken after the republish, lists the new digest.
+        let fresh = [vote_with(&new_digest)];
+        let (kept, _, _) = compute_consensus(&fresh, 1, &pool).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(missing_identities(&fresh, 1, &pool).unwrap().is_empty());
+    }
+
     #[test]
     fn median_odd_counts_pick_the_true_middle_value() {
         assert_eq!(median(vec![5]), 5);
