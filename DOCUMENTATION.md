@@ -653,7 +653,13 @@ The default is 20,000 iterations. A failure prints the offending input in hex. I
 4. `cargo audit --deny warnings` against all three lockfiles.
 5. `cargo deny check advisories sources`.
 
-Set `REQUIRE_AUDIT=1` to make a missing `cargo-audit` or `cargo-deny` an error, and `RUN_E2E=1` to add the end-to-end scripts. `.github/workflows/ci.yml` runs this on every push and pull request.
+Set `REQUIRE_AUDIT=1` to make a missing `cargo-audit` or `cargo-deny` an error, and `RUN_E2E=1` to add the end-to-end scripts. `.github/workflows/ci.yml` runs on every push and pull request, as three jobs:
+
+- **checks**: `./ci-check.sh` with `REQUIRE_AUDIT=1` (the five steps above).
+- **tests**: for each of Client, Relays and Authority, `cargo test --locked` (a debug build, so integer overflow checks are on), then the fuzz test with `ALLIUM_FUZZ_ITERS=1000000`. The Client job first verifies `vendor/`.
+- **miri**: for each crate, Miri on the cell, fragment and layer tests with `-Zmiri-disable-isolation`. Miri cannot run UDP sockets, so networked code is not covered.
+
+The end-to-end scripts are not in CI, because they depend on timing and need about a minute each; run them locally (or `RUN_E2E=1 ./ci-check.sh`) before a release.
 
 ### 10.5 Code layout
 

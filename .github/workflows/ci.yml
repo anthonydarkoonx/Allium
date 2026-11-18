@@ -1,4 +1,4 @@
-name: supply-chain
+name: ci
 
 on:
   push:
@@ -8,6 +8,7 @@ permissions:
   contents: read
 
 jobs:
+  # Vendor tree, re-vendor diff, locked builds, cargo audit, cargo deny (see ci-check.sh).
   checks:
     runs-on: ubuntu-latest
     steps:
@@ -20,3 +21,54 @@ jobs:
         env:
           REQUIRE_AUDIT: "1"
         run: ./ci-check.sh
+
+  # Unit and integration tests for each crate, then the wire-decoder fuzz test with many more
+  # iterations than its default. Debug builds, so integer overflow checks are on.
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [Client, Relays, Authority]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Verify vendor tree (Client builds only from vendor/)
+        if: matrix.crate == 'Client'
+        working-directory: .
+        run: ./verify-vendor.sh
+      - name: Unit and integration tests
+        run: cargo test --locked
+      - name: Wire-decoder fuzz test (1,000,000 iterations)
+        env:
+          ALLIUM_FUZZ_ITERS: "1000000"
+        run: cargo test --locked --test fuzz_decoders
+
+  # Miri (undefined-behaviour checker) on the pure-logic parsers. Miri cannot run UDP sockets, so
+  # the networked code is not covered; this checks the cell, fragment and layer code only.
+  miri:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [Client, Relays, Authority]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install nightly Rust with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - name: Miri on cell, fragment and layer tests
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          if [ "${{ matrix.crate }}" = "Client" ]; then
+            cargo +nightly miri test --locked --lib -- cell:: fragment:: layer::
+          else
+            cargo +nightly miri test --locked -p allium --lib -- cell:: fragment:: layer::
+          fi
