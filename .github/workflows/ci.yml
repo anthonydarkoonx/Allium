@@ -63,6 +63,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install nightly Rust with Miri
         run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      # Miri builds its own standard-library sysroot from crates.io. The Client's
+      # .cargo/config.toml restricts cargo to vendor/, so build the sysroot from a crate that
+      # has no such restriction; Miri then reuses it for every crate.
+      - name: Prepare the Miri sysroot
+        working-directory: Authority
+        run: cargo +nightly miri setup
       - name: Miri on cell, fragment and layer tests
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
