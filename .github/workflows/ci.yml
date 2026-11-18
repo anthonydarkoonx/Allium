@@ -22,7 +22,7 @@ jobs:
           REQUIRE_AUDIT: "1"
         run: ./ci-check.sh
 
-  # Unit and integration tests for each crate, then the wire-decoder fuzz test with many more
+  # Unit and integration tests for each crate (built offline from the vendored sources), then the wire-decoder fuzz test with many more
   # iterations than its default. Debug builds, so integer overflow checks are on.
   tests:
     runs-on: ubuntu-latest
@@ -37,8 +37,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Verify vendor tree (Client builds only from vendor/)
-        if: matrix.crate == 'Client'
+      - name: Verify the vendor trees (every crate builds only from vendor/ or vendor-server/)
         working-directory: .
         run: ./verify-vendor.sh
       - name: Unit and integration tests
@@ -63,12 +62,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install nightly Rust with Miri
         run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      # Miri builds its own standard-library sysroot from crates.io. The Client's
-      # .cargo/config.toml restricts cargo to vendor/, so build the sysroot from a crate that
-      # has no such restriction; Miri then reuses it for every crate.
+      # Miri builds its own standard-library sysroot from crates.io. Every crate's
+      # .cargo/config.toml restricts cargo to a vendor directory, so build the sysroot from a
+      # scratch crate that has no such restriction; Miri then reuses it for every crate.
       - name: Prepare the Miri sysroot
-        working-directory: Authority
-        run: cargo +nightly miri setup
+        working-directory: .
+        run: |
+          cargo new --lib "$RUNNER_TEMP/miri-sysroot"
+          (cd "$RUNNER_TEMP/miri-sysroot" && cargo +nightly miri setup)
       - name: Miri on cell, fragment and layer tests
         env:
           MIRIFLAGS: -Zmiri-disable-isolation

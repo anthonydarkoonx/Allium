@@ -13,29 +13,42 @@ cd "$(dirname "$0")"
 echo "== 1/5 vendor tree matches vendor.sha256"
 ./verify-vendor.sh
 
-echo "== 2/5 vendor/ is exactly what crates.io serves for Client/Cargo.lock"
-# vendor.sha256 only proves vendor/ is unchanged since the manifest was made.
-# This proves the tree itself is genuine: re-vendor from the lockfile (each
-# download is checked against the Cargo.lock checksum) and diff. It runs in a
-# temp copy because inside Client/ the source replacement in .cargo/config.toml
-# would make cargo read vendor/ itself. Needs network (or a warm cargo cache).
+echo "== 2/5 vendor/ and vendor-server/ are exactly what crates.io serves for the lockfiles"
+# The .sha256 manifests only prove a vendor tree is unchanged since the manifest was made.
+# This proves the tree itself is genuine: re-vendor from the lockfile(s) (each download is
+# checked against the Cargo.lock checksum) and diff. It runs in a temp copy because inside a
+# crate the source replacement in .cargo/config.toml would make cargo read the vendor tree
+# itself. Needs network (or a warm cargo cache).
 revendor="$(mktemp -d)"
 trap 'rm -rf "$revendor"' EXIT
-cp Client/Cargo.toml Client/Cargo.lock "$revendor/"
-cp -r Client/src "$revendor/src"
-if (cd "$revendor" && cargo vendor --locked --versioned-dirs "$revendor/vendor" >/dev/null 2>"$revendor/vendor.log"); then
-    if ! diff -r "$revendor/vendor" vendor >/dev/null; then
-        echo "error: vendor/ differs from a fresh 'cargo vendor' of Client/Cargo.lock:" >&2
-        diff -rq "$revendor/vendor" vendor >&2 || true
-        exit 1
+
+check_revendor() {  # check_revendor <label> <tree> <cargo vendor args...>   (run inside $revendor)
+    local label=$1 tree=$2; shift 2
+    if (cd "$revendor" && cargo vendor --locked --versioned-dirs "$@" "$revendor/fresh-$tree" >/dev/null 2>"$revendor/vendor-$tree.log"); then
+        if ! diff -r "$revendor/fresh-$tree" "$tree" >/dev/null; then
+            echo "error: $tree/ differs from a fresh 'cargo vendor' of $label:" >&2
+            diff -rq "$revendor/fresh-$tree" "$tree" >&2 || true
+            exit 1
+        fi
+        echo "$tree/ matches a fresh cargo vendor of $label"
+    elif [ "${REQUIRE_AUDIT:-0}" = 1 ]; then
+        echo "error: cargo vendor failed (network?):" >&2; tail -5 "$revendor/vendor-$tree.log" >&2; exit 1
+    else
+        echo "warning: cargo vendor failed (network?), skipping the re-vendor check of $tree:" >&2
+        tail -2 "$revendor/vendor-$tree.log" >&2
     fi
-    echo "vendor/ matches a fresh cargo vendor of Client/Cargo.lock"
-elif [ "${REQUIRE_AUDIT:-0}" = 1 ]; then
-    echo "error: cargo vendor failed (network?):" >&2; tail -5 "$revendor/vendor.log" >&2; exit 1
-else
-    echo "warning: cargo vendor failed (network?), skipping the re-vendor check:" >&2
-    tail -2 "$revendor/vendor.log" >&2
-fi
+}
+
+# Copy a crate's sources without its build output or its source-replacement config.
+copy_crate() {  # copy_crate <crate dir> <dest>
+    mkdir -p "$2" && tar -C "$1" --exclude=target --exclude=.cargo -cf - . | tar -C "$2" -xf -
+}
+
+mkdir "$revendor/client" && cp Client/Cargo.toml Client/Cargo.lock "$revendor/client/" && cp -r Client/src "$revendor/client/src"
+copy_crate Relays "$revendor/Relays"
+copy_crate Authority "$revendor/Authority"
+check_revendor "Client/Cargo.lock" vendor --manifest-path "$revendor/client/Cargo.toml"
+check_revendor "Relays/Cargo.lock and Authority/Cargo.lock" vendor-server --manifest-path "$revendor/Relays/Cargo.toml" -s "$revendor/Authority/Cargo.toml"
 
 echo "== 3/5 cargo build --locked (Cargo.lock must be up to date)"
 for d in Client Relays Authority; do

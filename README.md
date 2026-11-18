@@ -23,7 +23,7 @@ A client builds a three-hop circuit (guard → middle → exit) and opens a loca
 You need Linux, Rust 1.85 or newer, and `curl`.
 
 ```bash
-./build.sh all --release       # verifies vendor/ first, then builds all three crates
+./build.sh all --release       # verifies the vendor trees first, then builds all three crates
 ./testnet/start.sh             # authority + guard + 3 middles + 2 exits + SOCKS client, on loopback
 curl --socks5-hostname 127.0.0.1:9050 http://example.com
 ./testnet/stop.sh
@@ -71,7 +71,7 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 - **Hidden services.** Blinded, encrypted descriptors, introduction and rendezvous points, vanguards, and optional client authorization (only listed clients can find the service).
 - **Exit policy.** A port allow-list, and a block on private, loopback and link-local destinations.
 - **A directory authority that resists flooding.** Per-subnet rate and relay limits, a descriptor cap, and an allowlist mode (`--authorities`).
-- **Hash-pinned, vendored dependencies** for the client, checked before every build.
+- **Hash-pinned, vendored dependencies** for every crate, checked before every build. Builds never touch the network.
 
 ## Testing
 
@@ -96,14 +96,15 @@ Memory safety is not the same as security, and Allium has had no outside cryptog
 ## Repository layout
 
 ```
-Authority/   directory authority library + CLI
-Relays/      relay library (guard/middle/exit) + CLI
-Client/      client library (SOCKS proxy, hidden services) + CLI
-testnet/     start.sh / stop.sh for a local loopback network
-vendor/      vendored crates for the client, pinned by vendor.sha256
-build.sh     verify vendor/, then cargo build --locked
-ci-check.sh  vendor checks, locked builds, cargo audit, cargo deny
-e2e-*.sh     end-to-end tests on loopback
+Authority/       directory authority library + CLI
+Relays/          relay library (guard/middle/exit) + CLI
+Client/          client library (SOCKS proxy, hidden services) + CLI
+testnet/         start.sh / stop.sh for a local loopback network
+vendor/          vendored crates for the Client, pinned by vendor.sha256
+vendor-server/   vendored crates for Relays and Authority, pinned by vendor-server.sha256
+build.sh         verify the vendor trees, then cargo build --locked
+ci-check.sh      vendor checks, locked builds, cargo audit, cargo deny
+e2e-*.sh         end-to-end tests on loopback
 ```
 
 `Relays/` and `Authority/` share one library lineage, while `Client/` is a separate implementation of the same wire protocol. A protocol change has to land in all three, and the test suites pin the byte layout so they cannot drift apart.

@@ -75,7 +75,7 @@ You need Rust 1.85 or newer on Linux. Nothing else is required to build.
 ./build.sh all --release       # or: client | relays | authority
 ```
 
-`build.sh` first runs `verify-vendor.sh`, which checks every file under `vendor/` against `vendor.sha256` (the exact file set and contents). Only then does it run `cargo build --locked`, so `Cargo.lock` cannot change silently. The check has to run before cargo, not inside a build script, because dependency build scripts execute during compilation.
+`build.sh` first runs `verify-vendor.sh`, which checks every file under `vendor/` (the Client's dependencies) and `vendor-server/` (Relays and Authority) against `vendor.sha256` and `vendor-server.sha256` (the exact file set and contents of each). Only then does it run `cargo build --locked`, so `Cargo.lock` cannot change silently. The check has to run before cargo, not inside a build script, because dependency build scripts execute during compilation.
 
 Binaries:
 
@@ -87,9 +87,17 @@ Binaries:
 
 Notes:
 
-- The Client crate builds only from the vendored sources (`Client/.cargo/config.toml` replaces crates.io with `../vendor`). `Relays/` and `Authority/` resolve their dependencies, including `tokio`, from crates.io through their own `Cargo.lock` files and are not covered by `vendor/`.
+- All three crates build only from vendored sources: `Client/.cargo/config.toml` replaces crates.io with `../vendor`, and `Relays/.cargo/config.toml` and `Authority/.cargo/config.toml` replace it with `../vendor-server` (one tree holding both crates' dependencies, including `tokio`). A build never touches the network, and fails if a locked crate is missing from the vendor tree. `vendor-server/` is about 130 MB because it holds every platform's crates, Windows ones included; they are kept so the tree is byte-for-byte what `cargo vendor` produces and can be checked against crates.io.
 - Plain `cargo build` inside a crate works too, but skips the vendor check. Use `build.sh` for anything you will run for real.
-- To update a vendored dependency, change `Client/Cargo.lock`, re-run `cargo vendor --locked --versioned-dirs`, regenerate `vendor.sha256`, and confirm with `./ci-check.sh`, which re-vendors from the lockfile and diffs the result.
+- To update a vendored dependency, change the crate's `Cargo.lock` (`cargo update -p NAME` needs network, so run it in a copy of the crate without its `.cargo/` directory), then re-vendor and regenerate the manifest, and confirm with `./ci-check.sh`:
+
+  ```bash
+  # Client:             cargo vendor --locked --versioned-dirs --manifest-path Client/Cargo.toml vendor
+  # Relays + Authority: cargo vendor --locked --versioned-dirs --manifest-path Relays/Cargo.toml -s Authority/Cargo.toml vendor-server
+  (cd vendor && LC_ALL=C find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) > vendor.sha256            # likewise vendor-server.sha256
+  ```
+
+  Run `cargo vendor` from outside the crate (or with its `.cargo/` directory moved away), since inside it cargo reads the old vendor tree instead of crates.io.
 
 ---
 
@@ -601,7 +609,7 @@ sudo systemctl restart allium-authority
 sudo systemctl restart allium-guard allium-middle allium-exit
 ```
 
-Restart the authority before the relays, and keep every `--identity-file` as it is so identities (and pins) do not change.
+The release includes `vendor/` and `vendor-server/`, so the build on the server needs no network access; run `./verify-vendor.sh` first if you want the hash check. Restart the authority before the relays, and keep every `--identity-file` as it is so identities (and pins) do not change.
 
 ### 9.4 Keys and backups
 
@@ -647,8 +655,8 @@ The default is 20,000 iterations. A failure prints the offending input in hex. I
 
 `./ci-check.sh` runs, in order:
 
-1. The vendor tree matches `vendor.sha256`.
-2. `vendor/` is exactly what crates.io serves for `Client/Cargo.lock` (re-vendored in a temp directory and diffed; needs network).
+1. `vendor/` and `vendor-server/` match `vendor.sha256` and `vendor-server.sha256`.
+2. Both trees are exactly what crates.io serves for the lockfiles: `vendor/` for `Client/Cargo.lock`, `vendor-server/` for `Relays/Cargo.lock` and `Authority/Cargo.lock` (re-vendored in a temp directory and diffed; needs network).
 3. `cargo build --locked` for all three crates.
 4. `cargo audit --deny warnings` against all three lockfiles.
 5. `cargo deny check advisories sources`.
@@ -656,7 +664,7 @@ The default is 20,000 iterations. A failure prints the offending input in hex. I
 Set `REQUIRE_AUDIT=1` to make a missing `cargo-audit` or `cargo-deny` an error, and `RUN_E2E=1` to add the end-to-end scripts. `.github/workflows/ci.yml` runs on every push and pull request, as three jobs:
 
 - **checks**: `./ci-check.sh` with `REQUIRE_AUDIT=1` (the five steps above).
-- **tests**: for each of Client, Relays and Authority, `cargo test --locked` (a debug build, so integer overflow checks are on), then the fuzz test with `ALLIUM_FUZZ_ITERS=1000000`. The Client job first verifies `vendor/`.
+- **tests**: for each of Client, Relays and Authority, `cargo test --locked` (a debug build, so integer overflow checks are on), then the fuzz test with `ALLIUM_FUZZ_ITERS=1000000`. Each job first verifies both vendor trees, and the crates then build offline from them.
 - **miri**: for each crate, Miri on the cell, fragment and layer tests with `-Zmiri-disable-isolation`. Miri cannot run UDP sockets, so networked code is not covered.
 
 The end-to-end scripts are not in CI, because they depend on timing and need about a minute each; run them locally (or `RUN_E2E=1 ./ci-check.sh`) before a release.
@@ -697,7 +705,7 @@ What it does not give you:
 - **Anonymity depends on network size.** A handful of relays run by one person offers almost none.
 - **An open authority is not secure.** `--allow-open-authority` lets any relay register.
 - **Operational leaks are yours to avoid.** Applications can reveal who you are on their own (cookies, logins, DNS if you do not use hostname mode, browser fingerprints).
-- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, broken multi-worker relays, and Relays/Authority dependencies that are not vendored. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
+- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, and broken multi-worker relays. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
 - **Cryptography is unaudited.** The primitives come from the RustCrypto family and the post-quantum KEM from the in-tree `mlkem` module, but how they are combined has had no external review.
 
 Report security problems privately to the repository owner.

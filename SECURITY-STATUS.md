@@ -8,7 +8,7 @@ This file records what is fixed and what is still open from the internal review 
 
 | # | Severity | Finding | Status in v11.43 | What was checked |
 |---|---|---|---|---|
-| 1 | High | Unverified vendored dependencies | **Fixed** for the Client. Relays and Authority are not vendored (see open items) | `ci-check.sh` passes: vendor hash, re-vendor diff against crates.io, locked builds, `cargo audit`, `cargo deny`. The GitHub workflow runs this on every push and has passed |
+| 1 | High | Unverified vendored dependencies | **Fixed** for all three crates (Relays and Authority were brought under the same scheme afterwards) | `ci-check.sh` passes: vendor hashes for `vendor/` and `vendor-server/`, re-vendor diffs against crates.io for both, locked builds, `cargo audit`, `cargo deny`. Tampering with a vendored file, or adding one, is caught by `verify-vendor.sh` The GitHub workflow runs this on every push and has passed |
 | 2 | High | Rendezvous session had no replay/reorder/truncation protection | **Fixed** | `seal_close`/`peer_closed` and sequence-numbered frames present; hidden-service end-to-end run passes |
 | 3 | High | Guard discovery of hidden services via the rendezvous point | **Fixed** (vanguards, and a fail-closed extra hop for rendezvous circuits) | `vanguards.rs` present; `--allow-short-rendezvous` is off by default; service wrote `vanguards.state` in a live run |
 | 4 | High | Visitors dial intro points named by the service | **Fixed** | `pick_intro_point` present; hidden-service end-to-end run passes |
@@ -44,7 +44,6 @@ These are known and not fixed in this release.
 - The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays.
 
 **Supply chain**
-- **Relays and Authority are not vendored.** Their dependencies, including `tokio`, come from crates.io via `Cargo.lock`. `cargo audit` and `cargo deny` cover them, and `ci-check.sh` builds them with `--locked`, but the vendor hash check and the re-vendor diff cover only the Client.
 - Reproducible builds and signed releases are not done.
 
 **Process**
@@ -54,6 +53,7 @@ These are known and not fixed in this release.
 
 ## Changes since the review reports
 
+- **Relays and Authority are now vendored** like the Client. Their dependencies (including `tokio`) live in `vendor-server/`, pinned by `vendor-server.sha256`; `Relays/.cargo/config.toml` and `Authority/.cargo/config.toml` make cargo read only that tree, so a build never touches the network. `verify-vendor.sh` checks both trees, `ci-check.sh` re-vendors both from their lockfiles and diffs against crates.io, and CI verifies them before every build. The tree is about 130 MB because it keeps every platform's crates exactly as `cargo vendor` produces them.
 - **CI now runs the tests, the fuzz test and Miri**, not only the supply-chain checks: `cargo test --locked` for all three crates, the decoder fuzz test at 1,000,000 iterations, and Miri on the cell, fragment and layer tests. `cargo audit` and `cargo deny` were already there. The end-to-end scripts are not in CI.
 - **Single-cell CREATE rate-limiter gap (finding #11): fixed** (Relays and Authority). `handle_create` charged the per-address rate limiter before checking the return-routability cookie, so a flood of forged-source CREATEs grew the limiter by one bucket per forged address. It now checks the cookie first and answers a cookieless CREATE with a challenge, charging nothing; challenge replies share the global budget the fragmented path already used. Two regression tests per crate: the flood test failed on the old code (4,600 buckets) and passes now, and a second test checks that a sender holding a valid cookie is still charged, completes its handshake, and is rate limited if it continues. The end-to-end scripts (which exercise relay-to-relay EXTENDs through this path) pass.
 - **Vote/descriptor fetch race: fixed** (Client, Relays and Authority libraries). A client or relay took a signed vote, then fetched descriptors, and dropped any relay that republished in between (its new descriptor no longer matched the vote's digest), so it could work from a shortened relay list. `fetch_relay_directory` now notices when the vote lists relays with no matching descriptor and fetches a fresh vote and the descriptors again (up to 3 times, 400 ms apart); if some still do not match it logs that and continues without them. Measured on the loopback testnet with six relays republishing every 2 s: before, 6 of 60 fetches (10%) returned a short list (5 or 4 relays instead of 6); after, 60 of 60 returned all 6, for the client alone and for the new relays and client together. A regression test pins the property the retry relies on (a republished relay is reported missing until a fresh vote lists its new digest). Loopback only; not measured on a real network.
