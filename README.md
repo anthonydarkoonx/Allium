@@ -91,7 +91,7 @@ Each crate also has a dependency-free fuzz test of every wire decoder (`tests/fu
 
 ## Security
 
-Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. The review reports (`report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md`, `11.38-hs-quota-report.md`) record known findings; check them for what is still open.
+Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists each finding from the internal review (`report 11.20.md` and its companions) with its verified status in this release, and what is still open.
 
 ## Repository layout
 

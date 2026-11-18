@@ -1,0 +1,61 @@
+# Security status of Allium v11.43
+
+This file records what is fixed and what is still open from the internal review (`report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md`, `11.38-hs-quota-report.md`), checked against the v11.43 tree.
+
+**How to read it.** The reports carry their own remediation tables from 2026-10-01/02. This file re-checks each claim against the code in this release. "Confirmed" means the fix is present in the source, its regression tests pass in the current test run (Client 671, Relays 858, Authority 877, all passing), and, where noted, a further check was run. **It does not mean I re-audited each fix for soundness.** The review was an internal read of the code; Allium has had no outside cryptographic review.
+
+## The 17 findings
+
+| # | Severity | Finding | Status in v11.43 | What was checked |
+|---|---|---|---|---|
+| 1 | High | Unverified vendored dependencies | **Fixed** for the Client. Relays and Authority are not vendored (see open items) | `ci-check.sh` passes: vendor hash, re-vendor diff against crates.io, locked builds, `cargo audit`, `cargo deny`. The GitHub workflow runs this on every push and has passed |
+| 2 | High | Rendezvous session had no replay/reorder/truncation protection | **Fixed** | `seal_close`/`peer_closed` and sequence-numbered frames present; hidden-service end-to-end run passes |
+| 3 | High | Guard discovery of hidden services via the rendezvous point | **Fixed** (vanguards, and a fail-closed extra hop for rendezvous circuits) | `vanguards.rs` present; `--allow-short-rendezvous` is off by default; service wrote `vanguards.state` in a live run |
+| 4 | High | Visitors dial intro points named by the service | **Fixed** | `pick_intro_point` present; hidden-service end-to-end run passes |
+| 5 | High | Authority memory exhaustion via oversized reassembly | **Fixed** | Request cap and per-peer limit present in `Authority/allium/src/dirwire.rs` |
+| 6 | High | Exit memory exhaustion via per-stream reassemblers | **Fixed** (Relays and Authority) | `StreamReassemblers` present in both |
+| 7 | High | Relay memory exhaustion via stream-0 reassembly | **Fixed** | Pre-join cap present in Relays `socksproxy.rs`/`hswire.rs` |
+| 8 | High | Hidden-service and directory stores exhaustible by free identities | **Partly fixed** | Tenure-aware eviction, 2-hour lifetime cap, and a periodic `prune()` (`maybe_prune`) are present. **No proof of work or per-publish cost**, so a sustained flood still costs an attacker nothing; it now degrades service instead of locking out new services. `11.38-hs-quota-report.md` says this should be treated as open |
+| 9 | High | A malicious exit can exhaust client memory | **Fixed** | Caps on `pending_write` and related tables present in `Client/src/socksproxy.rs` |
+| 10 | Medium | Intro/rendezvous registrations evictable; service slots cloggable | **Mostly fixed** | Per-circuit caps and per-rendezvous-point slot share present. An attacker using many circuits or many rendezvous points is not stopped; that needs a per-introduction cost |
+| 11 | Medium | Pre-auth CREATE fragment starvation | **Fixed for fragments** | `admit_first_fragment` and `push_gated` present. **Still open:** a classical, single-cell CREATE (`handle_create`) charges the per-address rate limiter before the cookie is checked, so a flood of forged-source CREATEs grows that limiter's table. Confirmed unchanged in `Relays/allium/src/relay.rs` |
+| 12 | Medium | UDP handling holds the global egress mutex across DNS | **Fixed** in Relays. Authority's `exit.rs` is an older copy that still has the problem, but nothing in the authority uses it | `handle_datagram_shared` present |
+| 13 | Medium | Vote-parse panic in Relays/Authority | **Fixed** | Length check present in both. A fuzz test now feeds `decode_vote` and **fails when the check is removed** (checked by reintroducing the bug in a scratch copy) |
+| 14 | Medium | Directory index gave no privacy against the authority | **Fixed** (blinded descriptors) with stated limits | Blinded descriptor decoder present; hidden-service end-to-end run passes. The authority still sees publish and fetch timing and source addresses. No outside review |
+| 15 | Latent | Anonymous-relay pinning bypass | **Fixed** | `authenticate_relay` present in all three crates |
+| 16 | Latent | Trust-first-use directory connections | **Not live** | Checked by running both binaries: a relay or client given `--authority` without `--trust-authority` refuses to start. Residual: in the *library*, passing `None` for the trust set means trust-first-use, which is an API footgun |
+| 17 | Latent | Secret-dependent branch in ML-KEM `pke_decrypt` | **Fixed** for the compiler and target the report checked | The report confirmed it in release assembly. That is a property of that compiler and target, and a different build could differ. Cache-timing channels were not examined |
+
+## Still open
+
+These are known and not fixed in this release.
+
+**Directory and network**
+- **Vote/descriptor fetch race.** A client fetches the vote, then the descriptors, and drops any descriptor whose digest no longer matches the vote. A relay that republishes between the two fetches is dropped, so a fetch can return a shortened relay list. It is rare at the default 1200 s republish interval, and I found no mitigation in the code.
+- **Relay start-up.** The first publish to the authority sometimes times out (about 2 in 100 relay starts on a loopback network); the cause is unknown. The end-to-end scripts restart a relay once to work around it.
+- **Extend timeouts under load.** A circuit occasionally gets no EXTENDED reply from the next hop. A client started right after the relays can also fail to extend to an exit; `testnet/start.sh` waits to avoid this.
+- **No proof of work** on hidden-service publishes or introductions (#8, #10).
+
+**Relays**
+- **Multi-worker mode is broken.** With `ALLIUM_RELAY_WORKERS` above 1, a relay's own outbound EXTENDs and directory refreshes lose their replies. The default is 1. The fix needs a private outbound socket per worker.
+- A relay now runs on one core, so a busy relay becomes CPU-bound sooner.
+
+**Client**
+- Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
+- The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays.
+
+**Supply chain**
+- **Relays and Authority are not vendored.** Their dependencies, including `tokio`, come from crates.io via `Cargo.lock`. `cargo audit` and `cargo deny` cover them, and `ci-check.sh` builds them with `--locked`, but the vendor hash check and the re-vendor diff cover only the Client.
+- Reproducible builds and signed releases are not done.
+
+**Process**
+- No outside cryptographic review.
+- Findings were produced by reading the code; none were exploited.
+- Behaviour under real network load and packet loss has not been measured; all end-to-end runs are single-machine loopback.
+
+## Changes since the review reports
+
+- Dependency advisories found by `cargo audit` and fixed: `ctutils` 0.4.2 → 0.4.8 (RUSTSEC-2026-0385, Client) and `tokio` 1.53.1 → 1.54.1 (RUSTSEC-2026-0386, Relays and Authority).
+- `#![forbid(unsafe_code)]` on the Authority and Relays crates; the Client's only non-trivial `unsafe` block (`owned_circuit.rs`) was removed. Three `libc` calls remain in the Client's CLI binary.
+- A dependency-free fuzz test of the wire decoders in all three crates (`tests/fuzz_decoders.rs`), including the signed-vote parser.
+- Relays now print their public identity at startup, so an authority's `--authorities` allowlist can be built without extra tooling.

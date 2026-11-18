@@ -65,6 +65,7 @@ fn run_all(data: &[u8]) {
     let _ = handshake::CreatedBody::unpack(data);
     let _ = handshake::ChallengeBody::unpack(data);
     let _ = allium::consensus::decode_vote_request(data);
+    let _ = allium::consensus::decode_vote(data, allium::consensus::Trusted::AllowAnySigner, 1000.0, |_, _, _| true);
 }
 
 #[test]

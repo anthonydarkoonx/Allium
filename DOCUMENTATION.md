@@ -689,7 +689,7 @@ What it does not give you:
 - **Anonymity depends on network size.** A handful of relays run by one person offers almost none.
 - **An open authority is not secure.** `--allow-open-authority` lets any relay register.
 - **Operational leaks are yours to avoid.** Applications can reveal who you are on their own (cookies, logins, DNS if you do not use hostname mode, browser fingerprints).
-- **Known open issues.** `report 11.20.md` and `11.20-recom.md` record findings and proposed fixes from an internal review; `11.21-migration-report.md` and `11.38-hs-quota-report.md` cover later work. Read them for what is open before depending on a specific property.
+- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, a vote/descriptor fetch race, broken multi-worker relays, and Relays/Authority dependencies that are not vendored. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
 - **Cryptography is unaudited.** The primitives come from the RustCrypto family and the post-quantum KEM from the in-tree `mlkem` module, but how they are combined has had no external review.
 
 Report security problems privately to the repository owner.
