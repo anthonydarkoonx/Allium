@@ -170,7 +170,13 @@ For anything exposed, use `--authorities`:
 
 To onboard a new relay while locked down, get its identity hex, add it to `--authorities`, and restart the authority. Every restart needs the **complete** list, so keep it somewhere durable.
 
-**Getting a relay's identity hex is a known gap in this release:** only the authority prints its identity at startup; the relay CLI does not. The key file does not help either, since it holds the private master key, not the public identity. You can (a) add a one-line print to the relay CLI, mirroring the authority's, and restart each relay once (safe, because it reloads the same key), or (b) run the authority in open mode briefly, fetch the directory, and read each relay's identity off its descriptor. Either way, every relay must run with `--identity-file`, or its identity changes at each restart and the allowlist entry stops matching.
+**Getting a relay's identity hex:** each relay prints its public identity when it starts:
+
+```
+allium-relay guard: identity (for an authority's --authorities): a677cd12e4f3342c0a35fdf4eab3197ba82de104c010f085d523b49c194dd802
+```
+
+Copy it into the authority's `--authorities` list. (The key file is not the identity: it holds the private master key.) Every relay must run with `--identity-file`, or its identity changes at each restart and its allowlist entry stops matching; a relay started without one prints a warning saying so. A relay the allowlist does not include logs `refused the descriptor: descriptor identity is not a trusted directory authority`.
 
 ### 4.4 What the authority defends against
 
@@ -206,7 +212,7 @@ $R exit   --bind 203.0.113.10:9003 --identity-file keys/exit.key   --name exit \
 ```
 
 - The host in `--bind` is the address published to the directory, so it must be a real, reachable address (not `0.0.0.0`).
-- The relay prints `published descriptor to …` when it has registered.
+- The relay prints its identity at startup and `published descriptor to …` when it has registered.
 - With `--authority` set you must give `--trust-authority HEX`, or `--allow-unpinned-authority` for a demo.
 - Relays have no `--config` option.
 

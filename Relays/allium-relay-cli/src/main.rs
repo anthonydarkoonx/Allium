@@ -910,6 +910,20 @@ fn main() {
 // `allium::relay::RelayNode::new`/`run`.
 // ---------------------------------------------------------------------------
 
+/// Print this relay's public identity (the 64-hex-char Ed25519 key an authority's
+/// `--authorities` allowlist takes), and warn if it will not survive a restart.
+/// Only the primary shard prints, so a multi-worker relay logs it once.
+fn announce_identity(node: &Rc<RefCell<RelayNode>>, name: &str, identity_file: &Option<String>) {
+    let identity_hex: String = node.borrow().identity_public().iter().map(|b| format!("{b:02x}")).collect();
+    say(format!("allium-relay {name}: identity (for an authority's --authorities): {identity_hex}"));
+    if identity_file.is_none() {
+        say(format!(
+            "allium-relay {name}: WARNING no --identity-file given -- this identity is random and NOT persisted; it will \
+             be different on every restart. Pass --identity-file PATH to keep the same identity across restarts."
+        ));
+    }
+}
+
 async fn cmd_relay(args: RelayArgs, default_name: &str, master_key: Option<[u8; 32]>, is_primary: bool) -> Result<(), String> {
     let bind = parse_addr(&args.bind)?;
     let options = shard_relay_options(&args, default_name, master_key);
@@ -926,6 +940,9 @@ async fn cmd_relay(args: RelayArgs, default_name: &str, master_key: Option<[u8; 
         bind.1,
         if is_primary { "" } else { " (shard worker)" }
     ));
+    if is_primary {
+        announce_identity(&node, default_name, &args.identity_file);
+    }
     RelayNode::run(node, bind).await;
     Ok(())
 }
@@ -995,6 +1012,9 @@ async fn cmd_exit(args: ExitArgs, master_key: Option<[u8; 32]>, is_primary: bool
         bind.1,
         if is_primary { "" } else { " (shard worker)" }
     ));
+    if is_primary {
+        announce_identity(&node, "exit", &args.relay.identity_file);
+    }
     RelayNode::run(node, bind).await;
     Ok(())
 }
