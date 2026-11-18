@@ -124,7 +124,7 @@ The end-to-end scripts start their own networks and are the best worked examples
 
 | Script | What it checks |
 |---|---|
-| `e2e-loopback.sh` | An authority, relays, a hidden service and a SOCKS client; a rendezvous; 64 MB throughput; an unpublished address refused cleanly |
+| `e2e-loopback.sh` | An authority, relays, a hidden service and a SOCKS client; a rendezvous; 64 MB throughput; an unpublished address refused cleanly. `E2E_RELAY_WORKERS=4 ./e2e-loopback.sh` runs the guards and middles with 4 workers each |
 | `e2e-guard-history.sh` | The guard-age policy end to end |
 | `e2e-hs-publish-load.sh` | 24 hidden services publishing through the same middle relay |
 
@@ -257,7 +257,7 @@ The exit blocks private, loopback and link-local destinations by default, includ
 
 | Variable | Meaning |
 |---|---|
-| `ALLIUM_RELAY_WORKERS` | Number of worker shards. Default 1. **Leave it at 1**: with more than one worker, a relay's own outbound EXTENDs can lose their replies, and some circuits time out. This is a known gap in the code |
+| `ALLIUM_RELAY_WORKERS` | Number of worker shards (independent event loops sharing the relay's address). Default 1, which is right for most relays: one worker moves about 30 MB/s on loopback. More workers use more cores, because the kernel spreads different clients across them. **Use more than 1 only on guards and middles.** Each worker gets a private socket for talking to its next hops, so circuits, EXTENDs and directory refreshes work. An **exit** relay with more than 1 worker cannot serve as a hidden-service introduction or rendezvous point (that state is per worker, and a service and its visitors reach different workers), so hidden services that pick it fail; the relay prints a warning. A single flow always lands on one worker, so extra workers help with many clients, not one fast download. Not measured: the throughput gain from extra workers |
 
 ### 5.5 What a relay sees
 
@@ -591,7 +591,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-If you want to set `ALLIUM_RELAY_WORKERS`, put it in a drop-in at `allium-exit.service.d/override.conf` under `[Service]`, but leave it at `1` (see [5.4](#54-environment)).
+If you want to set `ALLIUM_RELAY_WORKERS`, put it in a drop-in at `allium-guard.service.d/override.conf` (or the middle's) under `[Service]`. Leave it at `1` on an exit (see [5.4](#54-environment)).
 
 ```bash
 sudo systemctl daemon-reload
@@ -705,7 +705,7 @@ What it does not give you:
 - **Anonymity depends on network size.** A handful of relays run by one person offers almost none.
 - **An open authority is not secure.** `--allow-open-authority` lets any relay register.
 - **Operational leaks are yours to avoid.** Applications can reveal who you are on their own (cookies, logins, DNS if you do not use hostname mode, browser fingerprints).
-- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, and broken multi-worker relays. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
+- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, and exit relays that cannot use more than one worker. The original reports are `report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md` and `11.38-hs-quota-report.md`.
 - **Cryptography is unaudited.** The primitives come from the RustCrypto family and the post-quantum KEM from the in-tree `mlkem` module, but how they are combined has had no external review.
 
 Report security problems privately to the repository owner.
@@ -723,7 +723,7 @@ Report security problems privately to the repository owner.
 | `no valid pair of vanguard relays` (hidden service) | Too few middles, or several in one /16. Add more relays in different address blocks |
 | A relay is never listed | It never published: check the relay's log for `published descriptor to …`; check the UDP port is open; check its `--bind` is a reachable address, not `0.0.0.0`; check it is on the authority's `--authorities` list if one is set. A relay retries a failed publish after 5 s, then 10 s, 20 s … up to 300 s, so a transient failure heals by itself |
 | `refused the descriptor: this address block has already published 32 new identities in the last 3600s` | The authority limits each address block (IPv4 /16) to 32 new relay identities per hour. Testing more than 32 relays from one machine hits it, because they all publish from the same address. Use fewer relays, or wait an hour; real relays on separate networks are not affected |
-| Circuits time out on a multi-worker relay | `ALLIUM_RELAY_WORKERS` is above 1. Unset it |
+| Hidden services fail when a relay has several workers | An **exit** relay is running with `ALLIUM_RELAY_WORKERS` above 1; its introduction and rendezvous state is per worker. Set it back to 1 on exits. Guards and middles are fine with more |
 | Client port already in use | Another client is on `--socks-port`; pick a different one |
 | `either all of --guard/--middle/--exit, or --authority, is required` | Give a full manual route or an authority |
 | Hidden service gives an empty response | The service is down or republishing; or the service is client-authorized and you have no (or the wrong) `--client-auth-key-file` |
@@ -766,7 +766,7 @@ Check each node's log first: it explains most start-up problems in plain text.
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `ALLIUM_RELAY_WORKERS` | relays | Worker shards; keep at 1 |
+| `ALLIUM_RELAY_WORKERS` | relays | Worker shards; default 1; use more only on guards and middles |
 | `ALLIUM_DEFAULT_AUTHORITY`, `ALLIUM_DEFAULT_TRUST_AUTHORITY` | client, service | Fallback authority address and its pin when none is given |
 | `ALLIUM_FUZZ_ITERS` | tests | Iterations for the fuzz test |
 | `REQUIRE_AUDIT`, `RUN_E2E` | `ci-check.sh` | See 10.4 |

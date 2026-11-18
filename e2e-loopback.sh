@@ -54,7 +54,11 @@ for b in "$AUTH_BIN" "$RELAY_BIN" "$CLIENT_BIN"; do
 done
 command -v curl >/dev/null || die "curl is required"
 command -v python3 >/dev/null || die "python3 is required"
-unset ALLIUM_RELAY_WORKERS   # test the default on purpose
+# Test the default (one worker) on purpose. Multi-worker relays can be tried with
+#   E2E_RELAY_WORKERS=N       workers for guards and middles (these are fully supported)
+#   E2E_EXIT_WORKERS=N        workers for exits (known not to support hidden services; see DOCUMENTATION.md)
+unset ALLIUM_RELAY_WORKERS
+GM_WORKERS="${E2E_RELAY_WORKERS:-1}"; EXIT_WORKERS="${E2E_EXIT_WORKERS:-1}"
 
 W="$(mktemp -d /tmp/allium-e2e.XXXXXX)"
 # The client's default state file is ~/.allium/state (plus ~/.allium/state.guard-history): without this a
@@ -122,7 +126,8 @@ wait_for "$W/auth.log" "listening on" 20 || die "the authority did not start (se
 
 relay() {  # relay ROLE NAME IP PORT [extra...]
     local role=$1 name=$2 ip=$3 port=$4; shift 4
-    start "$name" "$RELAY_BIN" "$role" --bind "$ip:$port" --identity-file "$W/$name.key" \
+    local workers=$GM_WORKERS; [ "$role" = exit ] && workers=$EXIT_WORKERS
+    start "$name" env "ALLIUM_RELAY_WORKERS=$workers" "$RELAY_BIN" "$role" --bind "$ip:$port" --identity-file "$W/$name.key" \
         --allow-private-extend --authority "$AUTH" --allow-unpinned-authority \
         --publish-interval 600 --name "$name" "$@"
 }

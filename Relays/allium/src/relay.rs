@@ -784,6 +784,11 @@ pub enum ForwardOutcome {
     NeedExtend { key: CircuitKeyTuple, target_addr: Addr, create_body: Vec<u8> },
 }
 
+/// Most next-hop addresses a node remembers for its private outbound socket. A node extends only to
+/// relays in the directory, so this is far above any real count; past it, traffic simply falls back
+/// to the shared socket.
+const MAX_TRACKED_NEXT_HOPS: usize = 4096;
+
 /// What [`RelayNode::handle_datagram`] decided to do with one datagram.
 /// Mirrors Python's `handle_datagram`, whose return shape is already
 /// uniform for the synchronous cases (`None` or `(bytes, addr)`); the two
@@ -866,6 +871,17 @@ pub struct RelayNodeOptions {
     /// anything supervising it -- both of which previously fell open
     /// (accept any non-private EXTEND target) instead of closed.
     pub require_known_relay_addrs: bool,
+    /// Give this node a second, private UDP socket (ephemeral port) for all traffic to the relays
+    /// it extends circuits to, in addition to the shared listening socket. `false` by default.
+    ///
+    /// Needed when several shard workers bind the same listening address with `SO_REUSEPORT`: the
+    /// kernel hashes each incoming datagram to *one* of those sockets by the sender's address, so a
+    /// next hop's reply to an EXTEND sent from the shared socket usually lands on a worker that
+    /// knows nothing about the circuit. A next hop that sees this node's private port as its
+    /// previous hop replies there, so the reply reaches the worker that sent the EXTEND. With a
+    /// single worker there is nothing to disambiguate, and leaving this off keeps every datagram
+    /// on the advertised port.
+    pub private_outbound_socket: bool,
 }
 impl Default for RelayNodeOptions {
     fn default() -> Self {
@@ -891,6 +907,7 @@ impl Default for RelayNodeOptions {
             cookie_secret: None,
             cookie_window_seconds: crate::handshake::DEFAULT_COOKIE_WINDOW_SECONDS,
             require_known_relay_addrs: false,
+            private_outbound_socket: false,
         }
     }
 }
@@ -928,6 +945,12 @@ pub struct RelayNode {
     known_relay_addrs: Option<HashSet<Addr>>,
     /// See `RelayNodeOptions::require_known_relay_addrs`.
     require_known_relay_addrs: bool,
+    /// See `RelayNodeOptions::private_outbound_socket`.
+    private_outbound_socket: bool,
+    /// The private outbound socket, once bound by `start` (only when `private_outbound_socket`).
+    out_sock: Option<Rc<tokio::net::UdpSocket>>,
+    /// Addresses this node has extended circuits to; datagrams to them go out of `out_sock`.
+    next_hops: HashSet<Addr>,
     // TOKIO-SOCK-FIELD-BEGIN
     sock: Option<Rc<tokio::net::UdpSocket>>,
     // TOKIO-SOCK-FIELD-END
@@ -1014,6 +1037,7 @@ impl RelayNode {
             cookie_secret,
             cookie_window_seconds,
             require_known_relay_addrs,
+            private_outbound_socket,
         } = options;
 
         let (static_private, identity_private) = if let Some(mk) = &master_key {
@@ -1067,6 +1091,9 @@ impl RelayNode {
             allow_private_extend,
             known_relay_addrs: None,
             require_known_relay_addrs,
+            private_outbound_socket,
+            out_sock: None,
+            next_hops: HashSet::new(),
             sock: None,
             next_hop_resolver: None,
             pending_extends: HashMap::new(),
@@ -1867,6 +1894,15 @@ impl RelayNode {
         };
         let new_circuit_id = body.circuit_id;
         let future_key: CircuitKeyTuple = (target_addr.0.clone(), target_addr.1, new_circuit_id);
+        // With a private outbound socket, everything sent to this next hop (the CREATE now, and
+        // the circuit's forwarded cells later) goes out of it, so the next hop keeps seeing one
+        // consistent source address and replies to it.
+        {
+            let mut n = node.borrow_mut();
+            if n.out_sock.is_some() && n.next_hops.len() < MAX_TRACKED_NEXT_HOPS {
+                n.next_hops.insert(target_addr.clone());
+            }
+        }
 
         let my_token = match secure_random_bytes(LINK_TOKEN_SIZE) {
             Ok(t) => t,
@@ -2146,7 +2182,14 @@ impl RelayNode {
         // its own `Rc` (cheap to clone, not tied to the node's borrow)
         // rather than reached through `node.borrow().sock.as_ref()` across
         // the `.await` point.
-        let Some(sock) = node.borrow().sock.clone() else {
+        let sock = {
+            let n = node.borrow();
+            match &n.out_sock {
+                Some(out) if n.next_hops.contains(addr) => Some(out.clone()),
+                _ => n.sock.clone(),
+            }
+        };
+        let Some(sock) = sock else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "socket not bound"));
         };
         sock.send_to(datagram, sock_addr).await?;
@@ -2177,6 +2220,12 @@ impl RelayNode {
 
     // TOKIO-MAKE-SOCKET-BEGIN
     async fn make_socket(bind_addr: &Addr) -> std::io::Result<Rc<tokio::net::UdpSocket>> {
+        RelayNode::make_socket_with(bind_addr, true).await
+    }
+
+    /// `shared`: set `SO_REUSEPORT` so several workers can bind the same address. The private
+    /// outbound socket is not shared: it binds an ephemeral port of its own.
+    async fn make_socket_with(bind_addr: &Addr, shared: bool) -> std::io::Result<Rc<tokio::net::UdpSocket>> {
         let addr = to_socket_addr(bind_addr)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "unparsable bind address"))?;
         // Mirrors Python's `_make_socket`: SO_REUSEADDR (so a restart can
@@ -2203,8 +2252,8 @@ impl RelayNode {
         use socket2::{Domain, Socket, Type};
         let domain = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
         let sock2 = Socket::new(domain, Type::DGRAM, None)?;
-        sock2.set_reuse_address(true)?;
-        sock2.set_reuse_port(true)?;
+        sock2.set_reuse_address(shared)?;
+        sock2.set_reuse_port(shared)?;
         if let Err(e) = sock2.set_recv_buffer_size(1 << 22) {
             eprintln!(
                 "allium: could not raise SO_RCVBUF ({e}); bursty transfers may drop cells under load"
@@ -2221,9 +2270,17 @@ impl RelayNode {
     // TOKIO-START-BEGIN
     pub async fn start(node: &Rc<RefCell<RelayNode>>, bind_addr: Addr) -> std::io::Result<Addr> {
         let sock = RelayNode::make_socket(&bind_addr).await?;
+        // Same host as the listening socket, ephemeral port: replies to this node's own EXTENDs
+        // come back here rather than to whichever shared socket the kernel hashes them to.
+        let out_sock = if node.borrow().private_outbound_socket {
+            Some(RelayNode::make_socket_with(&(bind_addr.0.clone(), 0), false).await?)
+        } else {
+            None
+        };
         let cleanup_interval = {
             let mut n = node.borrow_mut();
             n.sock = Some(sock);
+            n.out_sock = out_sock;
             n.cleanup_interval
         };
         if cleanup_interval > 0.0 {
@@ -2329,16 +2386,27 @@ impl RelayNode {
                 return;
             }
             let mut buf = [0u8; CELL_SIZE];
+            let mut out_buf = [0u8; CELL_SIZE];
             // The `Rc<UdpSocket>` handle is cloned out from behind a
             // short-lived `RefCell` borrow (the borrow itself ends here,
             // immediately), then kept alive in this local for the `.await`
             // below -- `recv_from` borrows `sock`, so `sock` must outlive
             // the future, exactly the same trap `send_datagram` documents.
             let sock = node.borrow().sock.clone().expect("checked above");
-            match sock.recv_from(&mut buf).await {
-                Ok((n, peer)) => {
+            let out_sock = node.borrow().out_sock.clone();
+            // Datagrams arrive on the shared listening socket or, for replies from this node's
+            // next hops, on its private outbound socket; both are handled identically.
+            let received = match &out_sock {
+                Some(out) => tokio::select! {
+                    r = sock.recv_from(&mut buf) => r.map(|(n, peer)| (n, peer, false)),
+                    r = out.recv_from(&mut out_buf) => r.map(|(n, peer)| (n, peer, true)),
+                },
+                None => sock.recv_from(&mut buf).await.map(|(n, peer)| (n, peer, false)),
+            };
+            match received {
+                Ok((n, peer, via_private)) => {
                     let peer_addr: Addr = (peer.ip().to_string(), peer.port());
-                    let datagram = &buf[..n];
+                    let datagram = if via_private { &out_buf[..n] } else { &buf[..n] };
                     let action = node.borrow_mut().handle_datagram(datagram, &peer_addr);
                     match action {
                         DatagramAction::Nothing => {}
@@ -2427,6 +2495,7 @@ impl RelayNode {
             let _ = task.await;
         }
         node.borrow_mut().sock = None;
+        node.borrow_mut().out_sock = None;
     }
     // TOKIO-STOP-END
 
@@ -3099,6 +3168,88 @@ mod tests {
         assert_eq!(entry.last_seen, last_seen_after_first, "a replayed cell must not refresh last_seen");
         assert_eq!(entry.cells_in, cells_in_after_first, "a replayed cell must not bump cells_in");
         assert_eq!(entry.bytes_in, bytes_in_after_first, "a replayed cell must not bump bytes_in");
+    }
+
+    fn run_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("failed to start tokio runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, f);
+    }
+
+    /// With a private outbound socket, datagrams to a node's own next hops leave from that socket
+    /// (an ephemeral port), and everything else (clients, previous hops) leaves from the listening
+    /// socket the node advertises.
+    #[test]
+    fn a_private_outbound_socket_carries_only_traffic_to_the_nodes_next_hops() {
+        run_local(async move {
+            let mut options = node_options("middle");
+            options.private_outbound_socket = true;
+            let node = Rc::new(RefCell::new(RelayNode::new(options).unwrap()));
+            let listening = RelayNode::start(&node, ("127.0.0.1".to_string(), 0)).await.unwrap();
+            let next_hop = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let next_hop_addr = ("127.0.0.1".to_string(), next_hop.local_addr().unwrap().port());
+            let client_addr = ("127.0.0.1".to_string(), client.local_addr().unwrap().port());
+            node.borrow_mut().next_hops.insert(next_hop_addr.clone());
+
+            RelayNode::send_datagram(&node, b"to the next hop", &next_hop_addr).await.unwrap();
+            RelayNode::send_datagram(&node, b"to the client", &client_addr).await.unwrap();
+
+            let mut buf = [0u8; 64];
+            let (n, from_next_hop) = next_hop.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"to the next hop");
+            let (n, from_client) = client.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"to the client");
+            assert_eq!(from_client.port(), listening.1, "a client is answered from the advertised port");
+            assert_ne!(from_next_hop.port(), listening.1, "the next hop is addressed from the private socket");
+            assert_eq!(node.borrow().stats.datagrams_out, 2);
+        });
+    }
+
+    /// Without the option nothing changes: no private socket exists, and even an address in the
+    /// next-hop set is reached from the listening socket.
+    #[test]
+    fn without_the_option_every_datagram_leaves_from_the_listening_socket() {
+        run_local(async move {
+            let node = Rc::new(RefCell::new(RelayNode::new(node_options("middle")).unwrap()));
+            let listening = RelayNode::start(&node, ("127.0.0.1".to_string(), 0)).await.unwrap();
+            assert!(node.borrow().out_sock.is_none());
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = ("127.0.0.1".to_string(), peer.local_addr().unwrap().port());
+            node.borrow_mut().next_hops.insert(peer_addr.clone());
+            RelayNode::send_datagram(&node, b"hello", &peer_addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let (_, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from.port(), listening.1);
+        });
+    }
+
+    /// Replies from a next hop arrive on the private socket; the serve loop must read it and hand
+    /// the datagram to the same handler as one from the listening socket.
+    #[test]
+    fn a_datagram_arriving_on_the_private_socket_is_handled() {
+        run_local(async move {
+            let mut options = node_options("middle");
+            options.private_outbound_socket = true;
+            let node = Rc::new(RefCell::new(RelayNode::new(options).unwrap()));
+            RelayNode::start(&node, ("127.0.0.1".to_string(), 0)).await.unwrap();
+            let private_port = node.borrow().out_sock.as_ref().unwrap().local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(RelayNode::serve_loop(node.clone()));
+
+            let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sender.send_to(b"not a cell", ("127.0.0.1", private_port)).await.unwrap();
+            let mut handled = false;
+            for _ in 0..200 {
+                // A wrong-length datagram is counted as a bad cell by the handler.
+                if node.borrow().stats.dropped_bad_cell >= 1 {
+                    handled = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            server.abort();
+            assert!(handled, "a datagram sent to the private socket was never read");
+        });
     }
 
     /// A circuit whose outgoing

@@ -448,6 +448,9 @@ pub(crate) fn shard_relay_options(relay: &RelayArgs, default_name: &str, master_
     options.allow_private_extend = relay.allow_private_extend;
     options.require_return_routability = relay.require_return_routability;
     options.require_known_relay_addrs = !authority_addresses(&relay.authority).is_empty();
+    // With several workers sharing one listening address, each needs a private socket for traffic
+    // to its own next hops (see `RelayNodeOptions::private_outbound_socket`).
+    options.private_outbound_socket = worker_count() > 1;
     if let Some(key) = master_key {
         options.master_key = Some(key.to_vec());
     }
@@ -464,35 +467,26 @@ pub(crate) fn shard_relay_options(relay: &RelayArgs, default_name: &str, master_
 /// at 1 so a single-core host, or a platform where the count can't be
 /// read, still runs exactly one worker, identical to before this change.
 ///
-/// **Known correctness gap with `workers > 1`** (found after this shipped; the
-/// reason the default is now 1):
-/// when this relay itself *originates* an EXTEND to the next hop (guard ->
-/// middle, middle -> exit), the outbound CREATE is sent from the shared,
-/// SO_REUSEPORT-bound listening socket -- so every shard's outbound
-/// traffic to that next hop looks identical on the wire (same source
-/// port), and the kernel picks exactly one fixed shard on *this* relay to
-/// receive that next hop's reply, regardless of which shard actually
-/// opened the pending request. Only the lucky circuits whose shard
-/// happens to match that fixed value get their CREATED/EXTENDED reply
-/// back; the rest time out. This does not affect the pure client-facing
-/// side (each client's address varies, so that hashes correctly), only a
-/// relay's own outbound extends. Until this has a real fix (a dedicated,
-/// non-shared per-shard socket for outbound extends), set
-/// leave `ALLIUM_RELAY_WORKERS` unset (single-shard operation, the
-/// pre-sharding, always-correct behavior).
+/// With more than one worker, every worker binds the same listening address (SO_REUSEPORT) and the
+/// kernel hashes each incoming datagram to one of them by the sender's address. That is right for
+/// clients (a client's address always hashes to the same worker), but not for replies to what this
+/// relay itself originates: an EXTEND sent from the shared socket is answered to the shared address,
+/// which the kernel may hash to a *different* worker. So each worker also gets a private outbound
+/// socket (`RelayNodeOptions::private_outbound_socket`) for everything it sends to its own next
+/// hops; the next hop replies to that private port, and the reply reaches the right worker. A single
+/// worker keeps using only the advertised port.
 pub(crate) fn worker_count() -> usize {
     worker_count_from(std::env::var("ALLIUM_RELAY_WORKERS").ok().as_deref())
 }
 
 /// The worker count for a given `ALLIUM_RELAY_WORKERS` value.
 ///
-/// **Defaults to 1.** It used to default to one worker per core, but with
-/// more than one worker a relay cannot reliably talk to anything it dials
-/// itself (see the known gap above): measured with the default 16 workers,
-/// no relay could refresh its directory from the authority and a client
-/// could not build a circuit through it at all (0 bytes, 3 attempts out of
-/// 3). One worker moves about 30 MB/s on loopback. More workers stay
-/// available, explicitly, with a warning from `main`.
+/// **Defaults to 1.** It used to default to one worker per core. Before each worker had a private
+/// outbound socket (see [`worker_count`]) a relay with several workers could not complete circuits
+/// at all (0 bytes through it). That is fixed for guards and middles, but an exit with several
+/// workers still cannot serve as a hidden-service introduction or rendezvous point (that state is
+/// per worker), so one worker stays the default. One worker moves about 30 MB/s on loopback. More
+/// workers are opt-in, and `main` says what to expect.
 pub(crate) fn worker_count_from(value: Option<&str>) -> usize {
     match value {
         None => 1,
@@ -504,6 +498,27 @@ pub(crate) fn worker_count_from(value: Option<&str>) -> usize {
             }
         },
     }
+}
+
+/// First retry delay after a failed publish cycle, in seconds.
+const PUBLISH_RETRY_BASE_SECS: f64 = 5.0;
+/// Longest delay between retries of a failing publish cycle, in seconds.
+const PUBLISH_RETRY_MAX_SECS: f64 = 300.0;
+
+/// How long to wait before the next descriptor-publish cycle.
+///
+/// After a cycle that published everywhere the wait is the full `publish_interval`. After a failed
+/// cycle (a dropped handshake, an unreachable authority, a refusal) the relay would otherwise stay
+/// out of the directory for a whole interval (20 minutes by default), so it retries sooner: 5 s,
+/// then 10 s, 20 s, ... doubling up to 300 s, and never longer than the interval itself.
+/// `consecutive_failures` is the number of failed cycles in a row, counting the one just finished.
+pub(crate) fn next_publish_delay(publish_interval: f64, consecutive_failures: u32) -> f64 {
+    if consecutive_failures == 0 {
+        return publish_interval;
+    }
+    let doublings = (consecutive_failures - 1).min(16) as i32;
+    let backoff = (PUBLISH_RETRY_BASE_SECS * 2f64.powi(doublings)).min(PUBLISH_RETRY_MAX_SECS);
+    backoff.min(publish_interval)
 }
 
 /// Publish `node`'s signed descriptor to `relay.authority`, once
@@ -529,27 +544,6 @@ pub(crate) fn worker_count_from(value: Option<&str>) -> usize {
 /// bare identity/address/role), and publish-to-every-address
 /// independently rather than treating several `--authority` addresses as
 /// one replicated quorum.
-/// First retry delay after a failed publish cycle, in seconds.
-const PUBLISH_RETRY_BASE_SECS: f64 = 5.0;
-/// Longest delay between retries of a failing publish cycle, in seconds.
-const PUBLISH_RETRY_MAX_SECS: f64 = 300.0;
-
-/// How long to wait before the next descriptor-publish cycle.
-///
-/// After a cycle that published everywhere the wait is the full `publish_interval`. After a failed
-/// cycle (a dropped handshake, an unreachable authority, a refusal) the relay would otherwise stay
-/// out of the directory for a whole interval (20 minutes by default), so it retries sooner: 5 s,
-/// then 10 s, 20 s, ... doubling up to 300 s, and never longer than the interval itself.
-/// `consecutive_failures` is the number of failed cycles in a row, counting the one just finished.
-pub(crate) fn next_publish_delay(publish_interval: f64, consecutive_failures: u32) -> f64 {
-    if consecutive_failures == 0 {
-        return publish_interval;
-    }
-    let doublings = (consecutive_failures - 1).min(16) as i32;
-    let backoff = (PUBLISH_RETRY_BASE_SECS * 2f64.powi(doublings)).min(PUBLISH_RETRY_MAX_SECS);
-    backoff.min(publish_interval)
-}
-
 pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &RelayArgs, role: &str) -> Result<(), String> {
     if relay.authority.is_none() {
         return Ok(());
@@ -872,10 +866,16 @@ fn main() {
     let workers = worker_count();
     if workers > 1 {
         say(format!(
-            "WARNING: ALLIUM_RELAY_WORKERS={workers}: with more than one worker this relay's own outbound traffic (EXTEND, directory refresh) \
-             is delivered to the wrong worker most of the time, so circuits through it and its directory refreshes mostly fail. \
-             Leave it unset (1 worker) unless you are testing this."
+            "ALLIUM_RELAY_WORKERS={workers}: running {workers} workers on one address; each uses a private socket for traffic to its next hops."
         ));
+        if matches!(cli.role, Role::Exit(_)) {
+            say(
+                "WARNING: an exit relay with more than one worker cannot serve as a hidden-service introduction or rendezvous point: \
+                 that state is per worker, and the service's circuit and its visitors' circuits reach different workers. Ordinary exiting \
+                 works, but hidden services that pick this relay will fail. Use 1 worker on exits."
+                    .to_string(),
+            );
+        }
     }
 
     // Checked once here, before
