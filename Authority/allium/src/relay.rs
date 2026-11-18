@@ -1235,8 +1235,31 @@ impl RelayNode {
 
     /// Answer a CREATE cell and remember the resulting keys. The reply is
     /// **not** sent here; the caller owns the socket.
+    ///
+    /// When return-routability cookies are required, a CREATE without a valid cookie for the
+    /// sender's address is answered with a challenge **before** the per-address rate limiter is
+    /// charged. That limiter keeps one bucket per distinct source address, so charging it first
+    /// let a flood of forged-source CREATEs grow it by one bucket per forged address. Challenge
+    /// replies share the one global budget the fragmented-CREATE path uses, so they stay bounded.
     pub fn handle_create(&mut self, datagram: &[u8], peer_addr: &Addr) -> Option<Cell> {
         let cell = Cell::unpack(datagram, true).ok()?;
+        if self.handshake.requires_return_routability() {
+            match self.handshake.admit_first_fragment(&cell.payload, cell.circuit_id, to_socket_addr(peer_addr)) {
+                crate::handshake::FirstFragmentVerdict::Admit => {}
+                crate::handshake::FirstFragmentVerdict::Drop => {
+                    self.stats.dropped_bad_cell += 1;
+                    return None;
+                }
+                crate::handshake::FirstFragmentVerdict::Challenge(reply) => {
+                    if !self.challenge_budget.allow(now()) {
+                        self.stats.dropped_challenge_budget += 1;
+                        return None;
+                    }
+                    self.stats.create_challenges_issued += 1;
+                    return Some(reply);
+                }
+            }
+        }
         if !self.create_rate_limiter.allow(&peer_addr.0, 1.0) {
             self.stats.dropped_create_rate_limited += 1;
             return None;
@@ -3644,6 +3667,61 @@ mod tests {
         assert!(replies < total as u64, "but not all of them: {replies}");
         assert_eq!(replies + node.stats.dropped_challenge_budget, total as u64, "every first fragment was either answered or counted");
         assert!(node.create_reassembler.is_empty());
+    }
+
+    /// A plain (single-cell) CREATE that carries no valid cookie must be challenged BEFORE the
+    /// per-address rate limiter is charged. That limiter keeps one bucket per distinct source
+    /// address, so charging it first let a flood of forged-source CREATEs grow it by one bucket
+    /// per forged address.
+    #[test]
+    fn a_flood_of_cookieless_creates_from_forged_addresses_charges_no_rate_limiter_bucket() {
+        let mut node = RelayNode::new(cookie_options("guard")).unwrap();
+        let mut c = client();
+        let create = c.create_bytes(CIRCUIT, None).unwrap();
+        let total = 4600u32;
+        let mut challenges = 0u64;
+        for i in 0..total {
+            let ip = format!("{}.{}.{}.1", 11 + (i / 65025), (i / 255) % 255, i % 255);
+            if let Some(reply) = node.handle_create(&create, &addr((ip.as_str(), 4000))) {
+                assert_eq!(reply.command, Command::CreateChallenge, "a cookieless CREATE only ever gets a challenge");
+                challenges += 1;
+            }
+        }
+        assert!(node.create_rate_limiter.bucket_keys().is_empty(), "forged addresses must not be tracked: {:?}", node.create_rate_limiter.bucket_keys().len());
+        assert!(node.keys_by_circuit.is_empty(), "no handshake ran");
+        // The one global budget that bounds challenge replies for fragments bounds these too.
+        assert!(challenges >= ChallengeBudget::BURST as u64, "the burst is allowed: {challenges}");
+        assert!(challenges < total as u64, "but not all of them: {challenges}");
+        assert_eq!(challenges + node.stats.dropped_challenge_budget, total as u64, "every CREATE was answered or counted");
+        assert_eq!(node.stats.create_challenges_issued, challenges);
+    }
+
+    /// Once a sender has proved its address with a cookie, it is charged like before: its CREATE
+    /// completes and its address gets a bucket (and is rate limited if it keeps going).
+    #[test]
+    fn a_cookie_holder_is_charged_to_the_rate_limiter_and_completes() {
+        let mut options = cookie_options("guard");
+        options.create_rate = 0.0001;
+        options.create_burst = 1;
+        let mut node = RelayNode::new(options).unwrap();
+        let mut c = client();
+
+        let first = c.create_bytes(CIRCUIT, None).unwrap();
+        let challenge = node.handle_create(&first, &addr(CLIENT_ADDR)).expect("challenge reply");
+        assert_eq!(challenge.command, Command::CreateChallenge);
+        assert!(node.create_rate_limiter.bucket_keys().is_empty(), "the challenge cost the sender nothing");
+        let cookie = c.parse_challenge(&challenge.pack(), Some(CIRCUIT)).unwrap();
+
+        let second = c.create_bytes(CIRCUIT, Some(&cookie)).unwrap();
+        let reply = node.handle_create(&second, &addr(CLIENT_ADDR)).expect("handshake succeeds with a cookie");
+        assert_eq!(reply.command, Command::Created);
+        assert_eq!(node.create_rate_limiter.bucket_keys(), vec![CLIENT_ADDR.0.to_string()]);
+
+        // Burst is 1: a second CREATE with a valid cookie from the same address is now rate limited.
+        let mut c2 = client();
+        let again = c2.create_bytes(CIRCUIT + 1, Some(&cookie)).unwrap();
+        assert!(node.handle_create(&again, &addr(CLIENT_ADDR)).is_none());
+        assert_eq!(node.stats.dropped_create_rate_limited, 1);
     }
 
     #[test]

@@ -479,7 +479,7 @@ impl RateLimiter {
     }
 
     #[cfg(test)]
-    fn bucket_keys(&self) -> Vec<String> {
+    pub(crate) fn bucket_keys(&self) -> Vec<String> {
         self.buckets.keys().cloned().collect()
     }
 
