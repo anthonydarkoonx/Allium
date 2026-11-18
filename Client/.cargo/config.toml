@@ -1,0 +1,12 @@
+# Build only from ../vendor (published crates.io releases, populated by
+# `cargo vendor` from Cargo.lock). Never fetch from the network.
+#
+# Cargo checks each vendored crate's package checksum against Cargo.lock but
+# does NOT re-hash the files at build time, so a tampered vendor/ tree still
+# builds. Keep running ../verify-vendor.sh (or ../build.sh) before building;
+# ../ci-check.sh also re-vendors from the lockfile and diffs the result.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "../vendor"

@@ -1,0 +1,124 @@
+Allium Rust client -- v9.0-stable
+==================================
+
+This build includes the fix for the SOCKS5 proxy hang (receive-pump thread
+starving a concurrent send() of the shared circuit lock -- see
+PORTING_NOTES.md and the doc comments in src/bin/allium_cli/transport.rs
+for the full write-up).
+
+Prerequisites
+-------------
+- A Rust toolchain (rustc + cargo). If you don't have one:
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+- curl (for testing the proxy afterwards).
+- Linux. (The fix uses a raw libc::poll() call, which is POSIX -- this has
+  only been built/tested on Linux.)
+
+
+1. Unzip and enter the project
+-------------------------------
+    unzip allium-client-v9.0-stable.zip -d allium-client
+    cd allium-client
+
+
+2. The vendored dependencies
+-----------------------------
+All crates.io dependencies are already in ../vendor (a "vendor" folder
+next to this project's folder, not inside it). They are the published
+crates.io releases, copied there by `cargo vendor`; .cargo/config.toml
+tells cargo to build only from that folder, so no network is needed.
+Cargo checks each crate against the checksum in Cargo.lock.
+
+Cargo does NOT re-check the files themselves at build time, so verify the
+vendor tree against the committed manifest before building. From the
+repository root (the folder containing Client/, Relays/, Authority/ and
+vendor/):
+
+    ./verify-vendor.sh
+
+or simply build with the wrapper, which verifies first and builds with
+--locked:
+
+    ./build.sh client --release
+
+It exits non-zero if any vendored file is changed, missing or extra. Run it
+before every build. ./ci-check.sh additionally re-downloads every crate
+from crates.io and checks that vendor/ matches exactly.
+
+
+3. Only after changing a dependency: rebuild the vendor tree
+---------------------------------------------------------------
+    ./scripts/fetch-vendor.sh
+
+This re-runs `cargo vendor` from Cargo.lock (needs network), replaces
+../vendor and regenerates ../vendor.sha256. Review the vendor.sha256 diff
+before committing it.
+
+
+4. Build
+--------
+    cargo build --release
+
+The binary lands at target/release/allium. First build compiles ~50
+crates from source, so it takes a bit; after that, incremental builds are
+fast.
+
+
+5. Run the client against your relay/authority infrastructure
+-----------------------------------------------------------------
+    ./target/release/allium client --authority AUTHORITY_IP:PORT --trust-authority TRUST_KEY_HEX
+
+For example, against the VPS used to test this build:
+
+    ./target/release/allium client --authority 87.106.219.231:9030 --trust-authority 916eae9faab3a04fe37909f777577b7b832a3927974602ac55757b9a0f677e80
+
+This builds a real 3-hop circuit through your network and then opens a
+SOCKS5 proxy on 127.0.0.1:9050 (the default -- override with
+--socks-port PORT). Leave it running.
+
+--trust-authority pins the authority's identity key so a
+man-in-the-middle can't silently swap in a different one; pass
+--allow-unpinned-authority instead if you deliberately want to skip
+pinning (not recommended).
+
+
+6. Test it
+----------
+In a second terminal, while the client from step 5 is still running:
+
+    curl -v --socks5-hostname 127.0.0.1:9050 http://ipleak.net
+
+A plain --socks5 (instead of --socks5-hostname) also works but resolves
+the hostname locally first, which defeats part of the point of routing
+through the circuit -- prefer --socks5-hostname so DNS resolution also
+goes through the exit.
+
+Any traffic you point at 127.0.0.1:9050 is fragmented into cells, sent
+through the 3-hop circuit, and answered by the exit -- browsers, other
+CLI tools, etc. can all use it the same way as any other SOCKS5 proxy.
+
+Ctrl-C the client to stop it.
+
+
+Other useful flags
+-------------------
+    --timeout SECONDS            per-hop / receive timeout (default 5)
+    --keepalive-interval SECONDS how often to ping to keep the circuit
+                                  alive (default 90; 0 disables it)
+    --no-congestion               disable the congestion-control window
+
+There is no --help flag -- see PORTING_NOTES.md and
+src/bin/allium_cli/args.rs for the full flag reference.
+
+
+Troubleshooting
+----------------
+- "failed to load source for dependency ..." or a checksum error from
+  cargo: the vendor folder is missing or does not match Cargo.lock --
+  run ./verify-vendor.sh from the repository root; if Cargo.lock was
+  changed on purpose, re-run step 3.
+- A CONNECT that fails with an "exit refused port" message in the log is
+  a real exit-policy rejection, not a bug -- the target address in a
+  CONNECT is resolved from the exit relay's point of view, not your own
+  machine's, so e.g. 127.0.0.1:SOMEPORT means "SOMEPORT on the exit
+  relay's own machine", not on yours.
