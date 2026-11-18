@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! allium: byte-compatible Rust port of the Allium UDP onion-routing protocol.
 
 mod hashutil;

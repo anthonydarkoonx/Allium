@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cell::{Cell, CellError, Command, PAYLOAD_SIZE};
@@ -344,8 +345,32 @@ impl Default for EncryptOptions {
 /// sends, regardless of which hop it is ultimately headed for, goes here.
 /// `hops`: the established hops' [`OnionCrypto`] instances, in route
 /// order. `addrs`/`names`/`keys` run parallel to `hops`.
+/// The socket a [`CircuitBuilder`] sends and receives on: either borrowed from the caller
+/// or shared through an `Arc` (so a builder can own its socket without self-reference or
+/// `unsafe`). Derefs to `UdpSocket`.
+#[derive(Clone)]
+pub enum SockHandle<'a> {
+    Borrowed(&'a UdpSocket),
+    Shared(Arc<UdpSocket>),
+}
+impl std::ops::Deref for SockHandle<'_> {
+    type Target = UdpSocket;
+    fn deref(&self) -> &UdpSocket {
+        match self {
+            SockHandle::Borrowed(s) => s,
+            SockHandle::Shared(s) => s,
+        }
+    }
+}
+impl<'a> From<&'a UdpSocket> for SockHandle<'a> {
+    fn from(s: &'a UdpSocket) -> Self { SockHandle::Borrowed(s) }
+}
+impl From<Arc<UdpSocket>> for SockHandle<'static> {
+    fn from(s: Arc<UdpSocket>) -> Self { SockHandle::Shared(s) }
+}
+
 pub struct CircuitBuilder<'a> {
-    sock: &'a UdpSocket,
+    sock: SockHandle<'a>,
     /// `{hop_name: ML-KEM-768 encapsulation key}` -- hops listed here get
     /// the post-quantum hybrid handshake; a per-call `kem_public` on
     /// [`CircuitBuilder::add_hop`]/[`CircuitBuilder::extend`] wins.
@@ -386,7 +411,7 @@ impl<'a> CircuitBuilder<'a> {
     /// Returns [`CircuitError::Build`] if `send_jitter` is negative.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        sock: &'a UdpSocket,
+        sock: impl Into<SockHandle<'a>>,
         cipher: Option<&str>,
         timeout: Duration,
         trusted_identities: Option<HashMap<String, Vec<[u8; IDENTITY_KEY_SIZE]>>>,
@@ -400,7 +425,7 @@ impl<'a> CircuitBuilder<'a> {
             return Err(CircuitError::Build(format!("send_jitter must not be negative, got {send_jitter}")));
         }
         Ok(CircuitBuilder {
-            sock,
+            sock: sock.into(),
             kem_keys: kem_keys.unwrap_or_default(),
             cipher: cipher.unwrap_or(DEFAULT_CIPHER).to_string(),
             timeout,
@@ -493,7 +518,7 @@ impl<'a> CircuitBuilder<'a> {
             // new request (never a replay) and never reuses a key under
             // the same circuit id.
             let mut client = self.client_for(name, kem_public.clone())?;
-            match client.handshake(self.sock, resolved, cid, 1) {
+            match client.handshake(&self.sock, resolved, cid, 1) {
                 Ok(keys) => {
                     self.guard_addr = Some(resolved);
                     self.hops.push(keys.to_onion_crypto(name, 0)?);
@@ -631,7 +656,7 @@ impl<'a> CircuitBuilder<'a> {
 
         // M3: only ever a datagram that actually came from the guard --
         // see `recv_from`.
-        let datagram = recv_from(self.sock, guard_addr, timeout).map_err(|e| {
+        let datagram = recv_from(&self.sock, guard_addr, timeout).map_err(|e| {
             CircuitError::ExtendTimeout(format!("no EXTENDED reply for hop {name:?} ({addr:?}) within {timeout:?}: {e}"))
         })?;
 
@@ -807,7 +832,7 @@ impl<'a> CircuitBuilder<'a> {
         let timeout = timeout.unwrap_or(self.timeout);
         let guard_addr = self.guard_addr.expect("hops established implies guard_addr is set");
         // M3: only ever a datagram that actually came from the guard.
-        let datagram = recv_from(self.sock, guard_addr, timeout).map_err(|e| CircuitError::Io(e.to_string()))?;
+        let datagram = recv_from(&self.sock, guard_addr, timeout).map_err(|e| CircuitError::Io(e.to_string()))?;
         let cell = Cell::unpack(&datagram, true)?;
         // Security audit fix (finding L6): `extend_once` already checks
         // this for an EXTENDED reply; `receive()` never did, for any

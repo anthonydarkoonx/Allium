@@ -1237,7 +1237,7 @@ pub fn dir_round_trip_over_circuit(
 /// descriptor named) with unpinned ones (a manually-given guard/middle
 /// with no `--trust-*` flag).
 pub fn build_generic_circuit<'a>(
-    sock: &'a UdpSocket,
+    sock: impl Into<allium::circuit::SockHandle<'a>>,
     hops: &[(String, Addr)],
     timeout: Duration,
     retries: u32,

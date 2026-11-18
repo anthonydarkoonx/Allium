@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `allium-authority-cli` -- a self-contained directory-authority CLI for
 //! the Allium onion-routing protocol: the `authority` role only.
 //!

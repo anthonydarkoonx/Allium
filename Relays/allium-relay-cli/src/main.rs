@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `allium-relay-cli` -- a self-contained relay-hosting CLI for the Allium
 //! onion-routing protocol: `guard`/`middle`/`exit` only.
 //!
