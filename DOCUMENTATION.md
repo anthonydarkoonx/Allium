@@ -240,7 +240,7 @@ $R exit   --bind 203.0.113.10:9003 --identity-file keys/exit.key   --name exit \
 | `--authority IP:PORT[,IP:PORT…]` | none | Authorities to publish to and fetch from |
 | `--trust-authority HEX` | none | Pin the authority's identity. Required whenever `--authority` is set |
 | `--allow-unpinned-authority` | off | Proceed with `--authority` but no pin. Demo only |
-| `--publish-interval SECONDS` | 1200 | How often to republish and refresh the directory |
+| `--publish-interval SECONDS` | 1200 | How often to republish and refresh the directory. A publish cycle that fails is retried sooner: after 5 s, then 10 s, 20 s and so on up to 300 s (never longer than this interval) |
 
 ### 5.3 Exit flags
 
@@ -721,7 +721,8 @@ Report security problems privately to the repository owner.
 | `1 self-declared guard(s) are live, but none has been observed for the required 21600s yet` | No guard has enough history. On your own test network use `--min-guard-age 0`; otherwise wait, or pin a guard with `--trust-guard` |
 | `extend to hop "exit" … timed out on all 3 attempt(s)` right after startup | Relays have not yet learned about each other. Wait a few seconds and try again (`testnet/start.sh` does this for you) |
 | `no valid pair of vanguard relays` (hidden service) | Too few middles, or several in one /16. Add more relays in different address blocks |
-| A relay is never listed | It never published: check the relay's log for `published descriptor to …`; check the UDP port is open; check its `--bind` is a reachable address, not `0.0.0.0`; check it is on the authority's `--authorities` list if one is set |
+| A relay is never listed | It never published: check the relay's log for `published descriptor to …`; check the UDP port is open; check its `--bind` is a reachable address, not `0.0.0.0`; check it is on the authority's `--authorities` list if one is set. A relay retries a failed publish after 5 s, then 10 s, 20 s … up to 300 s, so a transient failure heals by itself |
+| `refused the descriptor: this address block has already published 32 new identities in the last 3600s` | The authority limits each address block (IPv4 /16) to 32 new relay identities per hour. Testing more than 32 relays from one machine hits it, because they all publish from the same address. Use fewer relays, or wait an hour; real relays on separate networks are not affected |
 | Circuits time out on a multi-worker relay | `ALLIUM_RELAY_WORKERS` is above 1. Unset it |
 | Client port already in use | Another client is on `--socks-port`; pick a different one |
 | `either all of --guard/--middle/--exit, or --authority, is required` | Give a full manual route or an authority |

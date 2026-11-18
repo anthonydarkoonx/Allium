@@ -529,6 +529,27 @@ pub(crate) fn worker_count_from(value: Option<&str>) -> usize {
 /// bare identity/address/role), and publish-to-every-address
 /// independently rather than treating several `--authority` addresses as
 /// one replicated quorum.
+/// First retry delay after a failed publish cycle, in seconds.
+const PUBLISH_RETRY_BASE_SECS: f64 = 5.0;
+/// Longest delay between retries of a failing publish cycle, in seconds.
+const PUBLISH_RETRY_MAX_SECS: f64 = 300.0;
+
+/// How long to wait before the next descriptor-publish cycle.
+///
+/// After a cycle that published everywhere the wait is the full `publish_interval`. After a failed
+/// cycle (a dropped handshake, an unreachable authority, a refusal) the relay would otherwise stay
+/// out of the directory for a whole interval (20 minutes by default), so it retries sooner: 5 s,
+/// then 10 s, 20 s, ... doubling up to 300 s, and never longer than the interval itself.
+/// `consecutive_failures` is the number of failed cycles in a row, counting the one just finished.
+pub(crate) fn next_publish_delay(publish_interval: f64, consecutive_failures: u32) -> f64 {
+    if consecutive_failures == 0 {
+        return publish_interval;
+    }
+    let doublings = (consecutive_failures - 1).min(16) as i32;
+    let backoff = (PUBLISH_RETRY_BASE_SECS * 2f64.powi(doublings)).min(PUBLISH_RETRY_MAX_SECS);
+    backoff.min(publish_interval)
+}
+
 pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &RelayArgs, role: &str) -> Result<(), String> {
     if relay.authority.is_none() {
         return Ok(());
@@ -555,6 +576,7 @@ pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &
 
     std::thread::spawn(move || {
         let ops = allium::nat::Ed25519Ops::real();
+        let mut consecutive_failures: u32 = 0;
         loop {
             // Mirrors
             // `spawn_directory_refresher`'s own panic guard (see its
@@ -579,30 +601,57 @@ pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &
                     allium::directory::CreateOptions::default(),
                 ) {
                     Ok(descriptor) => {
+                        // True only if every authority accepted the descriptor.
+                        let mut all_published = true;
                         for addr in &addresses {
                             match allium::dirwire::encode_publish_request(&descriptor) {
                                 Ok(request_bytes) => match allium::dir_round_trip(addr, trusted.clone(), &request_bytes) {
                                     Ok(reply_bytes) => match allium::dirwire::decode_publish_reply(&reply_bytes) {
                                         Ok((true, _)) => say(format!("{role_name}: published descriptor to {addr:?}")),
-                                        Ok((false, msg)) => say(format!("{role_name}: {addr:?} refused the descriptor: {msg}")),
-                                        Err(e) => say(format!("{role_name}: malformed publish reply from {addr:?}: {e}")),
+                                        Ok((false, msg)) => {
+                                            all_published = false;
+                                            say(format!("{role_name}: {addr:?} refused the descriptor: {msg}"))
+                                        }
+                                        Err(e) => {
+                                            all_published = false;
+                                            say(format!("{role_name}: malformed publish reply from {addr:?}: {e}"))
+                                        }
                                     },
-                                    Err(e) => say(format!("{role_name}: could not publish to {addr:?}: {e}")),
+                                    Err(e) => {
+                                        all_published = false;
+                                        say(format!("{role_name}: could not publish to {addr:?}: {e}"))
+                                    }
                                 },
-                                Err(e) => say(format!("{role_name}: could not encode descriptor: {e}")),
+                                Err(e) => {
+                                    all_published = false;
+                                    say(format!("{role_name}: could not encode descriptor: {e}"))
+                                }
                             }
                         }
+                        all_published
                     }
-                    Err(e) => say(format!("{role_name}: could not build a descriptor to publish: {e}")),
+                    Err(e) => {
+                        say(format!("{role_name}: could not build a descriptor to publish: {e}"));
+                        false
+                    }
                 }
             }));
-            if let Err(panic_payload) = outcome {
-                say(format!(
-                    "{role_name}: descriptor-publish cycle panicked ({}) -- will retry next cycle instead of stopping forever",
-                    panic_message(panic_payload)
-                ));
+            let published = match outcome {
+                Ok(all_published) => all_published,
+                Err(panic_payload) => {
+                    say(format!(
+                        "{role_name}: descriptor-publish cycle panicked ({}) -- will retry instead of stopping forever",
+                        panic_message(panic_payload)
+                    ));
+                    false
+                }
+            };
+            consecutive_failures = if published { 0 } else { consecutive_failures.saturating_add(1) };
+            let pause = next_publish_delay(publish_interval, consecutive_failures);
+            if !published {
+                say(format!("{role_name}: publish did not complete; retrying in {pause:.0}s"));
             }
-            std::thread::sleep(std::time::Duration::from_secs_f64(publish_interval));
+            std::thread::sleep(std::time::Duration::from_secs_f64(pause));
         }
     });
     Ok(())
@@ -1302,6 +1351,27 @@ mod tests {
         assert_eq!(options.max_circuit_age, Some(3600.0));
         assert!(!options.require_return_routability);
         assert!(options.master_key.is_none());
+    }
+
+    #[test]
+    fn a_successful_publish_waits_the_full_interval() {
+        assert_eq!(next_publish_delay(1200.0, 0), 1200.0);
+        assert_eq!(next_publish_delay(2.0, 0), 2.0);
+    }
+
+    #[test]
+    fn a_failed_publish_retries_with_a_doubling_delay_up_to_a_cap() {
+        let delays: Vec<f64> = (1..=9).map(|n| next_publish_delay(1200.0, n)).collect();
+        assert_eq!(delays, vec![5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0]);
+        // Enormous failure counts neither overflow nor exceed the cap.
+        assert_eq!(next_publish_delay(1200.0, u32::MAX), 300.0);
+    }
+
+    #[test]
+    fn a_retry_is_never_later_than_the_publish_interval() {
+        assert_eq!(next_publish_delay(3.0, 1), 3.0);
+        assert_eq!(next_publish_delay(60.0, 5), 60.0);
+        assert_eq!(next_publish_delay(1.0, 10), 1.0);
     }
 
     #[test]
