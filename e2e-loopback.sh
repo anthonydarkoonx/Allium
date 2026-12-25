@@ -17,7 +17,7 @@
 # Relays republish every 600 s (default 1200 s), not every 20 s: a client fetches the signed vote and then
 # the descriptors and keeps only descriptors the vote lists, so a relay that republishes between the two
 # is dropped from that fetch. With 13 relays at 20 s that happened often enough to make the checks that
-# depend on a directory fetch fail about one run in four (see report 11.20.md, "Later operational findings").
+# depend on a directory fetch fail about one run in four (see docs/audit/11.20-report.md, "Later operational findings").
 # Relays run with their default settings: ALLIUM_RELAY_WORKERS is unset on
 # purpose (a relay that cannot dial its next hop under the default settings was
 # once invisible to every test that forced one worker).

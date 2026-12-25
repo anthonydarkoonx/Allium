@@ -6,7 +6,7 @@
 #   AUTH_BIN=/path/to/other/authority ./e2e-hs-publish-load.sh   (to compare authorities)
 #
 # A hidden service publishes over guard -> middle -> authority, so the
-# authority sees the middle relay, not the publisher (11.38-hs-quota-report.md).
+# authority sees the middle relay, not the publisher (docs/audit/11.38-hs-quota-report.md).
 # An authority that rate-limits or charges a quota per peer address therefore
 # refuses honest services once enough share a middle. This starts N_SERVICES
 # (default 24) services, 3 s apart, all with the same --middle, on a loopback

@@ -1407,7 +1407,7 @@ impl EntryMeta {
 /// available through [`Self::publish_from`], but the authority does not use
 /// it for hidden-service publishes: those arrive over a circuit, so the
 /// "source" it sees is the middle relay, not the publisher (see
-/// `11.38-hs-quota-report.md`).
+/// `docs/audit/11.38-hs-quota-report.md`).
 pub struct BlindedHsDirectory {
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     max_descriptor_lifetime: f64,

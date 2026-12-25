@@ -8,7 +8,7 @@
 #
 # Every download is checked by cargo against the checksum in Cargo.lock, and
 # --locked refuses to change Cargo.lock. (Until 11.21 this script cloned
-# pinned upstream git commits instead; see 11.21-migration-report.md.)
+# pinned upstream git commits instead; see docs/audit/11.21-migration-report.md.)
 #
 # Runs in a temp copy of the manifest: inside Client/, the source replacement
 # in .cargo/config.toml would make cargo read the old vendor/ itself.

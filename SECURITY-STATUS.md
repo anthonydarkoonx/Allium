@@ -1,30 +1,32 @@
 # Security status of Allium v11.43
 
-This file records what is fixed and what is still open from the internal review (`report 11.20.md`, `11.20-recom.md`, `11.21-migration-report.md`, `11.38-hs-quota-report.md`), checked against the v11.43 tree.
+This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
 **How to read it.** The reports carry their own remediation tables from 2026-10-01/02. This file re-checks each claim against the code in this release. "Confirmed" means the fix is present in the source, its regression tests pass in the current test run (Client 671, Relays 858, Authority 877, all passing), and, where noted, a further check was run. **It does not mean I re-audited each fix for soundness.** The review was an internal read of the code; Allium has had no outside cryptographic review.
+
+**Re-check, 2026-12-25.** All 17 findings were read against the source again, this time asking whether each fix holds, not only whether it is present. None of the 17 is still there in its original form. Three are only partly fixed (#8, #9, #10), and some of the new limits can themselves be abused. The status column below and the "Still open" list include the results; the detail is in [Re-check of 2026-12-25](#re-check-of-2026-12-25), whose items are numbered R1 to R8. A row with no re-check note was confirmed present by reading and nothing new was found. **This re-check was code reading only:** no tests or end-to-end runs were repeated and nothing was exploited. The test counts and live checks quoted elsewhere in this file are from the earlier check.
 
 ## The 17 findings
 
 | # | Severity | Finding | Status in v11.43 | What was checked |
 |---|---|---|---|---|
-| 1 | High | Unverified vendored dependencies | **Fixed** for all three crates (Relays and Authority were brought under the same scheme afterwards) | `ci-check.sh` passes: vendor hashes for `vendor/` and `vendor-server/`, re-vendor diffs against crates.io for both, locked builds, `cargo audit`, `cargo deny`. Tampering with a vendored file, or adding one, is caught by `verify-vendor.sh` The GitHub workflow runs this on every push and has passed |
-| 2 | High | Rendezvous session had no replay/reorder/truncation protection | **Fixed** | `seal_close`/`peer_closed` and sequence-numbered frames present; hidden-service end-to-end run passes |
-| 3 | High | Guard discovery of hidden services via the rendezvous point | **Fixed** (vanguards, and a fail-closed extra hop for rendezvous circuits) | `vanguards.rs` present; `--allow-short-rendezvous` is off by default; service wrote `vanguards.state` in a live run |
+| 1 | High | Unverified vendored dependencies | **Fixed** for all three crates (Relays and Authority were brought under the same scheme afterwards) | `ci-check.sh` passes: vendor hashes for `vendor/` and `vendor-server/`, re-vendor diffs against crates.io for both, locked builds, `cargo audit`, `cargo deny`. Tampering with a vendored file, or adding one, is caught by `verify-vendor.sh` The GitHub workflow runs this on every push and has passed. Re-check: `verify-vendor.sh` passed again (1,658 and 3,803 files); `ci-check.sh` was not re-run. The instruction to pipe a `curl` download into `tar` is gone from `Client/building_directing.txt` |
+| 2 | High | Rendezvous session had no replay/reorder/truncation protection | **Fixed** | `seal_close`/`peer_closed` and sequence-numbered frames present; hidden-service end-to-end run passes. Re-check: direction, kind and sequence number are bound into every frame and both sides open frames with `open_frame`. One small gap on the service side (R8) |
+| 3 | High | Guard discovery of hidden services via the rendezvous point | **Fixed** for introduction and rendezvous circuits (vanguards, and a fail-closed extra hop). **Not covered:** the descriptor-publish circuit (R7) | `vanguards.rs` present; `--allow-short-rendezvous` is off by default; service wrote `vanguards.state` in a live run. Re-check: the rendezvous point is dialed at the directory's address, never the client's |
 | 4 | High | Visitors dial intro points named by the service | **Fixed** | `pick_intro_point` present; hidden-service end-to-end run passes |
-| 5 | High | Authority memory exhaustion via oversized reassembly | **Fixed** | Request cap and per-peer limit present in `Authority/allium/src/dirwire.rs` |
-| 6 | High | Exit memory exhaustion via per-stream reassemblers | **Fixed** (Relays and Authority) | `StreamReassemblers` present in both |
-| 7 | High | Relay memory exhaustion via stream-0 reassembly | **Fixed** | Pre-join cap present in Relays `socksproxy.rs`/`hswire.rs` |
-| 8 | High | Hidden-service and directory stores exhaustible by free identities | **Partly fixed** | Tenure-aware eviction, 2-hour lifetime cap, and a periodic `prune()` (`maybe_prune`) are present. **No proof of work or per-publish cost**, so a sustained flood still costs an attacker nothing; it now degrades service instead of locking out new services. `11.38-hs-quota-report.md` says this should be treated as open |
-| 9 | High | A malicious exit can exhaust client memory | **Fixed** | Caps on `pending_write` and related tables present in `Client/src/socksproxy.rs` |
-| 10 | Medium | Intro/rendezvous registrations evictable; service slots cloggable | **Mostly fixed** | Per-circuit caps and per-rendezvous-point slot share present. An attacker using many circuits or many rendezvous points is not stopped; that needs a per-introduction cost |
+| 5 | High | Authority memory exhaustion via oversized reassembly | **Fixed** as a memory bound. The per-peer limit has a side effect (R4) | Request cap and per-peer limit present in `Authority/allium/src/dirwire.rs`. Re-check: about 330 KB per request and 256 requests in flight at most |
+| 6 | High | Exit memory exhaustion via per-stream reassemblers | **Fixed** as a memory bound (Relays and Authority). The shared budget can be pinned by one circuit (R6) | `StreamReassemblers` present in both; a forgotten circuit's entries are dropped |
+| 7 | High | Relay memory exhaustion via stream-0 reassembly | **Fixed** as a memory bound. The shared budget can be pinned (R5) | Pre-join cap present in Relays `socksproxy.rs`/`hswire.rs` |
+| 8 | High | Hidden-service and directory stores exhaustible by free identities | **Open** (memory is bounded; availability is not) | Tenure-aware eviction, 2-hour lifetime cap, and a periodic `prune()` (`maybe_prune`) are present. **No proof of work or per-publish cost**, so a sustained flood still costs an attacker nothing. Re-check (R1): an earlier version of this row said a flood now only degrades service. Reading the eviction order, a sustained flood still locks out every new service, and every existing one after its daily key change. `docs/audit/11.38-hs-quota-report.md` says this should be treated as open |
+| 9 | High | A malicious exit can exhaust client memory | **Partly fixed** | Caps on `pending_write` and related tables present in `Client/src/socksproxy.rs`. Re-check (R2): the CLI reassembles return data in `transport.rs`, where a hostile exit can still make the client hold roughly 4 GB per circuit |
+| 10 | Medium | Intro/rendezvous registrations evictable; service slots cloggable | **Partly fixed** | Per-circuit caps and per-rendezvous-point slot share present, and a full table no longer evicts an arbitrary registration. An attacker using many circuits or many rendezvous points is not stopped; that needs a per-introduction cost. Re-check (R3): the service still never replaces an introduction point it has lost |
 | 11 | Medium | Pre-auth CREATE fragment starvation | **Fixed** (fragmented and single-cell CREATEs) | `admit_first_fragment` and `push_gated` gate fragmented CREATEs; `handle_create` now does the same cookie check before it charges the per-address rate limiter, so forged-source CREATEs create no limiter buckets (test: 4,600 forged addresses left the limiter empty; it held 4,600 buckets before the change). Challenge replies on both paths share one global budget |
 | 12 | Medium | UDP handling holds the global egress mutex across DNS | **Fixed** in Relays. Authority's `exit.rs` is an older copy that still has the problem, but nothing in the authority uses it | `handle_datagram_shared` present |
 | 13 | Medium | Vote-parse panic in Relays/Authority | **Fixed** | Length check present in both. A fuzz test now feeds `decode_vote` and **fails when the check is removed** (checked by reintroducing the bug in a scratch copy) |
 | 14 | Medium | Directory index gave no privacy against the authority | **Fixed** (blinded descriptors) with stated limits | Blinded descriptor decoder present; hidden-service end-to-end run passes. The authority still sees publish and fetch timing and source addresses. No outside review |
-| 15 | Latent | Anonymous-relay pinning bypass | **Fixed** | `authenticate_relay` present in all three crates |
+| 15 | Latent | Anonymous-relay pinning bypass | **Fixed** | `authenticate_relay` present in all three crates. Re-check: the `allow_anonymous_relay` flag still exists, but a client with pins refuses an anonymous relay whatever the flag says |
 | 16 | Latent | Trust-first-use directory connections | **Not live** | Checked by running both binaries: a relay or client given `--authority` without `--trust-authority` refuses to start. Residual: in the *library*, passing `None` for the trust set means trust-first-use, which is an API footgun |
-| 17 | Latent | Secret-dependent branch in ML-KEM `pke_decrypt` | **Fixed** for the compiler and target the report checked | The report confirmed it in release assembly. That is a property of that compiler and target, and a different build could differ. Cache-timing channels were not examined |
+| 17 | Latent | Secret-dependent branch in ML-KEM `pke_decrypt` | **Fixed** for the compiler and target the report checked | The report confirmed it in release assembly. That is a property of that compiler and target, and a different build could differ. Cache-timing channels were not examined. Re-check: the branch-free bit packing is in the source of all three copies; compiled output was not looked at again. The rest of decryption reduces secret values with `rem_euclid`, which relies on the compiler to emit constant-time code; that was not examined either |
 
 ## Still open
 
@@ -33,22 +35,51 @@ These are known and not fixed in this release.
 **Directory and network**
 - **Extend timeouts under load.** A circuit occasionally gets no EXTENDED reply from the next hop. A client started right after the relays can also fail to extend to an exit; `testnet/start.sh` waits to avoid this.
 - **No proof of work** on hidden-service publishes or introductions (#8, #10).
+- **A sustained publish flood locks services out of the directory** (#8, R1).
+- **The authority's cap on requests in flight is charged to the relay that forwards them**, so a few held-open requests through a relay block everyone else's directory requests through it (R4).
+- **A service's descriptor publishes do not use its vanguards**, so the authority sees the service's fixed middle relay (R7).
 
 **Relays**
 - **Exit relays cannot use more than one worker** (`ALLIUM_RELAY_WORKERS` above 1). Introduction and rendezvous state is per worker, and a hidden service and its visitors reach an exit through circuits the kernel hashes to different workers, so hidden services that pick such an exit fail. Making it work needs that state shared across workers, plus forwarding between them. The relay warns at start-up. Guards and middles are fine with more than one worker (see below). The default is 1.
+- **The shared reassembly budgets can be pinned.** About 64 circuits can stop all hidden-service traffic through a relay (R5), and one circuit can use up an exit's whole out-of-order stream budget (R6).
 - A relay on one worker uses one core, so a busy relay becomes CPU-bound sooner. Whether extra workers raise throughput has not been measured.
 
 **Client**
 - Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
-- The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays.
+- The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays. The 2026-12-25 re-check did not look at it either.
+- **A hostile exit can still make the client buffer roughly 4 GB per circuit** (#9, R2).
+- **A hidden service does not replace an introduction point it has lost** (#10, R3).
+- A service's local server cannot tell a cut-off request from a finished one (#2, R8).
 
 **Supply chain**
 - Reproducible builds and signed releases are not done.
 
 **Process**
 - No outside cryptographic review.
-- Findings were produced by reading the code; none were exploited.
+- Findings were produced by reading the code; none were exploited. That includes R1 to R8.
 - Behaviour under real network load and packet loss has not been measured; all end-to-end runs are single-machine loopback.
+
+## Re-check of 2026-12-25
+
+Each item below was found by reading the v11.43 source. None was reproduced, so treat the numbers as what the code allows, not as measurements. Function names are given instead of line numbers because lines move.
+
+**R1. A publish flood still locks services out (#8, open).** `BlindedHsDirectory::pick_victim` (`Authority/allium/src/hiddenservice.rs`) evicts never-refreshed entries oldest first while there are at least 1,024 of them. An entry counts as refreshed only when it is republished 10 minutes or more after it was first stored, and a service republishes every 20 minutes. So an attacker who publishes new throwaway keys fast enough to cycle the 4,096-entry store inside that gap (at most about 3.4 publishes a second) pushes every honest newcomer out before its second publish. Publishes carry no cost and no rate limit, and one circuit can send any number of them. A service's blinded key changes every 24 hours (`HS_DIRECTORY_INDEX_PERIOD`) and the service publishes only the current period's key, so every service is a newcomer once a day. Under a sustained flood all services would therefore drop out within a day and stay out. Needs a per-publish cost (proof of work), or tenure that carries across periods.
+
+**R2. A hostile exit can still exhaust client memory (#9, partly fixed).** The `pending_write` caps in `Client/src/socksproxy.rs` are in place. But the CLI reassembles return-path data in `CircuitTransport::receive` (`Client/src/bin/allium_cli/transport.rs`), which creates a reassembler for any stream id the exit sends: up to `MAX_RETURN_REASSEMBLERS` = 1,024, each holding up to `MAX_PENDING` = 4,096 out-of-order chunks of about 1 KB. That is roughly 4 GB per circuit. The relay-side fix counts bytes (1 MiB per stream, 64 MiB in total); the client counts chunks. Needs a byte cap per stream and per circuit, and fragments for stream ids the client never opened should be dropped.
+
+**R3. A service never replaces a lost introduction point (#10, partly fixed).** `run_service` (`Client/src/bin/allium_cli/hsserver.rs`) registers its introduction points once at start-up. `intro_receive_loop` sends keepalives but does not notice a dead circuit or a dropped registration, and the publish loop keeps listing the same introduction points. An introduction relay that restarts, or that chooses to drop the registration, silently removes that introduction point until the service is restarted.
+
+**R4. The authority's in-flight request cap is charged to the forwarding relay (#5 side effect).** `DirRequestReassemblers::push` (`Authority/allium/src/directory.rs`) allows 8 requests in flight per peer address (`MAX_PENDING_DIR_REASSEMBLERS_PER_PEER`). For a request that arrives over a circuit, the peer is the last relay before the authority, not the sender. This is the same mistake `docs/audit/11.38-hs-quota-report.md` found in the publish quota. Eight circuits through one relay, each holding a half-sent request, make the authority drop every new directory request that arrives through that relay: descriptor fetches and publishes by anyone using it as their middle. The relay's own descriptor publish comes from the same address, so it appears to be blocked too, which would let the relay age out of the directory. The entries are freed only when the circuits are forgotten. Needs a timeout on half-received requests, and a limit that is not keyed on a relay's address.
+
+**R5. The hidden-service reassembly budget can be pinned (#7 side effect).** `HsRelayState::hs_push` (`Relays/allium/src/socksproxy.rs`) refuses every fragment once `MAX_HS_REASSEMBLY_BYTES` (64 MiB) is held. A circuit that has joined a rendezvous may hold about 1 MiB, and an attacker can join a rendezvous with itself. About 64 such circuits, each holding an unfinished message, fill the budget. After that the relay drops all hidden-service messages from everyone (introductions, registrations, rendezvous data) for as long as the attacker keeps the circuits alive. The biggest holder is evicted only when the entry count reaches 4,096, which this attack never reaches. Needs a per-circuit share of the budget, or eviction of the biggest holder when the byte budget is full.
+
+**R6. One circuit can use an exit's whole out-of-order stream budget (#6 side effect).** `StreamReassemblers::push` (same file) allows a circuit 128 streams of 1 MiB out-of-order data each, which is more than the 64 MiB global budget. One circuit can fill it, and then other circuits' out-of-order fragments are dropped. In-order data still flows, so this is lower severity than R5.
+
+**R7. Descriptor publishes skip the vanguards (#3 gap).** Introduction and rendezvous circuits go guard, layer 2, layer 3, far end. The descriptor publish, every 20 minutes, goes through `dir_round_trip_over_circuit` (`Client/src/bin/allium_cli/dirclient.rs`), which builds guard, the fixed middle, authority. The authority therefore sees the service's permanent middle relay as its peer. Descriptors are blinded, but anyone who knows a service's address can compute its blinded key for the period, so an authority (or whoever compromises one) can tie a known service to its middle relay. This is finding #3's first step with the authority in the place of the rendezvous point.
+
+**R8. A cut-off request looks finished to the local server (#2 gap, low).** When `forward_session_to_tcp` (`hsserver.rs`) sees a gap in the sequence it stops and the connection to the local server is closed. The local server sees the same end-of-stream it would see after an authenticated close. A rendezvous point can therefore still truncate a visitor's request as far as the local application can tell, for protocols that rely on end-of-stream to mark the end of a body. Nothing is replayed or reordered.
+
+**Not covered by the re-check:** the Client's `reliability.rs`, the compiled ML-KEM code, `ci-check.sh` (`cargo audit`, `cargo deny`, re-vendor diffs), and all tests and end-to-end scripts.
 
 ## Changes since the review reports
 

@@ -91,7 +91,7 @@ Each crate also has a dependency-free fuzz test of every wire decoder (`tests/fu
 
 ## Security
 
-Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists each finding from the internal review (`report 11.20.md` and its companions) with its verified status in this release, and what is still open.
+Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists each finding from the internal review (`docs/audit/11.20-report.md` and its companions) with its verified status in this release, and what is still open.
 
 ## Repository layout
 
@@ -99,6 +99,7 @@ Memory safety is not the same as security, and Allium has had no outside cryptog
 Authority/       directory authority library + CLI
 Relays/          relay library (guard/middle/exit) + CLI
 Client/          client library (SOCKS proxy, hidden services) + CLI
+docs/audit/      archived reports from the 11.20 internal security review
 testnet/         start.sh / stop.sh for a local loopback network
 vendor/          vendored crates for the Client, pinned by vendor.sha256
 vendor-server/   vendored crates for Relays and Authority, pinned by vendor-server.sha256

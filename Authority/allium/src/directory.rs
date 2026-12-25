@@ -1637,7 +1637,7 @@ const AUTHORITY_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// arrive over a guard/middle/authority circuit, so the peer address is the
 /// middle relay's, and limiting by it blocks honest services behind a busy or
 /// attacked middle while charging the publisher nothing (see
-/// `11.38-hs-quota-report.md`). The store bounds itself by evicting the
+/// `docs/audit/11.38-hs-quota-report.md`). The store bounds itself by evicting the
 /// descriptors with the least tenure instead (`BlindedHsDirectory`).
 #[derive(Default)]
 struct AuthorityMaintenance {
@@ -1829,7 +1829,7 @@ impl AuthorityService {
     /// services behind a busy or attacked middle while costing a flooding
     /// publisher nothing. A full store evicts by tenure (never-refreshed entries and the
     /// shortest-tenured ones first) instead
-    /// of refusing (`BlindedHsDirectory`); see `11.38-hs-quota-report.md`.
+    /// of refusing (`BlindedHsDirectory`); see `docs/audit/11.38-hs-quota-report.md`.
     fn answer_hs3_publish(hsd: &Rc<RefCell<crate::hiddenservice::BlindedHsDirectory>>, blinded: crate::hiddenservice::BlindedDescriptor) -> Vec<u8> {
         match hsd.borrow_mut().publish(blinded) {
             Ok(_accepted) => crate::dirwire::encode_hs3_publish_reply(true, ""),
