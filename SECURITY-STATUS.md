@@ -83,6 +83,7 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **`curve25519-dalek` 5.0.0 → 5.1.0 in the Client** (RUSTSEC-2026-0620, wrong results from the AVX-512 backend). Version 5.0.0 used that backend only with explicit build flags.
 - **Long hidden-service transfers are no longer cut off after about 5 minutes.** Relays drop a circuit that has sent nothing forward for their idle timeout (300 s), and data coming back does not count, so a download lost its circuit partway. Both ends of a rendezvous now send a padding cell every `keepalive_interval` (90 s). A 16 MB download that used to stop near 10 MB now completes. If the local application stops reading for several minutes, no keepalive is sent; this case was not tested.
 - **Hidden-service downloads no longer overflow the client's receive buffer.** Sockets for hidden-service and directory circuits used the OS default buffer. In VM tests 6 of 10 downloads of 200 KB arrived intact before the change and 10 of 10 after it, with no packets dropped.
 - **Hidden services can send more than one cell again.** Data was cut to fit a 3-hop circuit, but the service's circuits are 4 hops long (vanguards), so any response larger than about one cell stopped the forwarding. Pieces are now sized from the circuit's length. `e2e-loopback.sh` checks a 200 KB download and upload through a hidden service; the download fails without the change.

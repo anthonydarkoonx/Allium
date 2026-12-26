@@ -37,7 +37,7 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["preco
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "hazmat"] }
 # Direct dependency for the point/scalar arithmetic key blinding needs (it was
 # already in the build through the dalek crates above).
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["precomputed-tables"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["precomputed-tables"] }
 subtle = { version = "2.6.0", default-features = false }
 
 # Security audit fix (2026-09-26): already vendored (transitive dependency
