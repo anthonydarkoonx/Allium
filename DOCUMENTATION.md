@@ -413,6 +413,8 @@ The service directory also holds state files: `guard.state` and its history, `va
 
 A service's long-lived circuits end at relays it does not control: an introduction point (picked at random) and a rendezvous point (named by the client). An adversary running relays would learn the hop before those, then the one before that, and so walk back to the service's guard. Allium keeps layered, persistent "vanguard" relays for the middle positions of a service's circuits to make that walk much harder. If not enough distinct relays exist to satisfy the rules, a service logs `no valid pair of vanguard relays`; a small test network needs enough middles in separate /16 blocks.
 
+A service checks each introduction point every `--keepalive-interval` seconds (default 90) by sending its registration again. After three unanswered checks it sets up another, on a relay it is not already using where there is one, and publishes a new descriptor at once. Failed or short-lived introduction points are replaced with a delay that doubles from 30 s to 10 minutes. A keepalive interval of 0 turns the checks off.
+
 ### 7.4 Restricting who can find the service
 
 By default anyone who knows the address can connect. With client authorization, only clients whose public keys you list can even learn the introduction points:
