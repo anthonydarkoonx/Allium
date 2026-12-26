@@ -44,6 +44,10 @@ These are known and not fixed in this release.
 - **The shared reassembly budgets can be pinned.** About 64 circuits can stop all hidden-service traffic through a relay (R5), and one circuit can use up an exit's whole out-of-order stream budget (R6).
 - A relay on one worker uses one core, so a busy relay becomes CPU-bound sooner. Whether extra workers raise throughput has not been measured.
 
+**Post-quantum handshake**
+- **It is not in use.** Relays can answer the hybrid X25519 + ML-KEM-768 handshake, but `allium-relay-cli` publishes its descriptor without the ML-KEM key, so clients and services that take keys from the directory build classical X25519 hops. `README.md` and `DOCUMENTATION.md` describe the hybrid handshake as working.
+- **`--require-pq` is not checked on hidden-service circuits**, and hidden-service directory lookups and publishes are classical on every hop.
+
 **Client**
 - Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
 - The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays. The 2026-12-25 re-check did not look at it either.
@@ -82,7 +86,8 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
-- **A client tries another rendezvous point when one is down** (up to 3 relays). It now builds the rendezvous circuit before sending the introduction. In VM tests with one exit relay stopped, 10 of 10 connections succeeded, 3 of them after a retry. **It also tries another introduction point** (up to 3) when one is down or refuses, with a new key and cookie each time. In VM tests with one of three introduction relays stopped, the connections that picked it went on through another. Giving up on a stopped relay takes 24 s or more, sometimes much more.
+- **The client uses an introduction point's post-quantum key** when its directory lists one. This has no effect until relays publish keys (above).
+- **A client tries another rendezvous point when one is down** (up to 3 relays). It now builds the rendezvous circuit before sending the introduction. In VM tests with one exit relay stopped, 10 of 10 connections succeeded, 3 of them after a retry. **It also tries another introduction point** (up to 3) when one is down or refuses, with a new key and cookie each time. In VM tests with one of three introduction relays stopped, the connections that picked it went on through another. Giving up on a stopped relay took 26 s with `--timeout 8` (three attempts); longer waits seen in those tests were the test VMs freezing.
 - **A service replaces introduction points it has lost** (R3). It sends each one its registration again every `keepalive_interval` (90 s), gives it up after three unanswered checks, registers on another relay and republishes. In VM tests a stopped relay was replaced in about 100 s, and a restarted one was registered with again. Not covered: a relay that answers the checks but drops introductions, and an attacker who knocks introduction points over to make the service pick new relays (replacement is only slowed, by a delay of 30 s to 10 min).
 - **Relays and Authority moved to `curve25519-dalek` 5.1.0, `ed25519-dalek` 3.0.0 and `x25519-dalek` 3.0.0** (RUSTSEC-2026-0620). Version 4.1.3 used the faulty AVX-512 backend automatically when built with a nightly compiler on a CPU that has it. Unit, fuzz and Miri tests pass, existing identity key files give the same identities, and old and new programs interoperate on loopback. Also dropped the yanked `serde` crates and updated `pin-project-lite`.
 - **`curve25519-dalek` 5.0.0 → 5.1.0 in the Client** (RUSTSEC-2026-0620, wrong results from the AVX-512 backend). Version 5.0.0 used that backend only with explicit build flags.

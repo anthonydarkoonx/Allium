@@ -10,7 +10,7 @@
 //! that protocol changes in this port, only (as in every other command
 //! module) `asyncio`/coroutines become direct blocking calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
@@ -374,6 +374,17 @@ fn build_to_rendezvous<T>(
     Err(last_error.expect("RENDEZVOUS_ATTEMPTS is at least one"))
 }
 
+/// Post-quantum keys for a circuit to an introduction point: the entry hops'
+/// plus the point's own, as this client's directory lists it. The descriptor
+/// has no say in it.
+fn intro_kem_keys(entry: &HashMap<String, Vec<u8>>, directory: &Directory, intro: &IntroPoint) -> HashMap<String, Vec<u8>> {
+    let mut kem_keys = entry.clone();
+    if let Some(pq) = directory.get(&intro.relay_identity).and_then(RelayDescriptor::pq_kem_public) {
+        kem_keys.insert("intro".to_string(), pq.to_vec());
+    }
+    kem_keys
+}
+
 /// Introduction points to try before giving a connection up. One that has just
 /// gone down stays in the descriptor until the service replaces it.
 const INTRO_ATTEMPTS: usize = 3;
@@ -560,7 +571,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
                 ("middle".to_string(), middle_addr.clone()),
                 ("intro".to_string(), (intro.host.clone(), intro.port)),
             ];
-            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(args.kem_keys.clone()))
+            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(intro_kem_keys(&args.kem_keys, &directory, intro)))
                 .map_err(|e| CliExit::error(format!("client: {e}")))?;
 
             // New for every attempt: an introduction that got through although
@@ -717,7 +728,6 @@ mod tests {
     use super::*;
     use allium::directory::{CreateOptions, DirectoryOptions, EXT_REACHABILITY};
     use ed25519_dalek::SigningKey;
-    use std::collections::HashMap;
 
     fn relay(host: &str, port: u16, roles: &[&str], nat: bool) -> RelayDescriptor {
         let seed: [u8; 32] = allium::osrand::bytes(32).try_into().unwrap();
@@ -1064,6 +1074,23 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(tried, RENDEZVOUS_ATTEMPTS);
+    }
+
+    #[test]
+    fn the_introduction_hop_gets_the_post_quantum_key_the_directory_lists() {
+        let seed: [u8; 32] = allium::osrand::bytes(32).try_into().unwrap();
+        let options = CreateOptions { pq_kem_public: Some(vec![3u8; 1184]), ..Default::default() };
+        let with_key = RelayDescriptor::create(&SigningKey::from_bytes(&seed).to_bytes(), vec![7u8; 32], "1.1.1.1", 9001, vec!["exit".to_string()], 3600.0, None, options).unwrap();
+        let without_key = relay("2.2.2.2", 9001, &["exit"], false);
+        let directory = directory_with(&[&with_key, &without_key]);
+        let entry = HashMap::from([("guard".to_string(), vec![1u8; 1184])]);
+
+        let keys = intro_kem_keys(&entry, &directory, &intro_point_for(&with_key, "1.1.1.1", 9001));
+        assert_eq!(keys.get("intro"), Some(&vec![3u8; 1184]));
+        assert_eq!(keys.get("guard"), entry.get("guard"));
+
+        let keys = intro_kem_keys(&entry, &directory, &intro_point_for(&without_key, "2.2.2.2", 9001));
+        assert_eq!(keys, entry);
     }
 
     // -- introduce_through_any --
