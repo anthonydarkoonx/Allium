@@ -529,8 +529,8 @@ pub(crate) fn next_publish_delay(publish_interval: f64, consecutive_failures: u3
 ///
 /// Runs on a dedicated OS thread, not the tokio `LocalSet` (`node` is
 /// `Rc<RefCell<..>>`, not `Send`, so this snapshots the two plain byte
-/// arrays it actually needs -- the relay's Ed25519 identity private key
-/// and its X25519 static public key, both `Copy` -- once at startup rather
+/// keys it actually needs -- the relay's Ed25519 identity private key and
+/// its X25519 and ML-KEM public keys -- once at startup rather
 /// than holding any live reference into `node`; same "blocking sync work
 /// belongs on its own thread" reasoning applied to a *periodic* background
 /// loop, so a slow/unreachable authority stalls only this thread, never
@@ -539,9 +539,8 @@ pub(crate) fn next_publish_delay(publish_interval: f64, consecutive_failures: u3
 /// **Deliberate scope reductions from Python**: no NAT-observed-address
 /// wait (NAT rendezvous is not wired into this port's `guard`/`middle`/
 /// `exit` at all), no `--advertise` override (`--bind`'s own host is
-/// always what gets published), no bandwidth/family/exit-port-summary/
-/// ML-KEM descriptor metadata (every published descriptor here is the
-/// bare identity/address/role), and publish-to-every-address
+/// always what gets published), no bandwidth/family/exit-port-summary
+/// descriptor metadata, and publish-to-every-address
 /// independently rather than treating several `--authority` addresses as
 /// one replicated quorum.
 pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &RelayArgs, role: &str) -> Result<(), String> {
@@ -563,9 +562,9 @@ pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &
     let bind = parse_addr(&relay.bind)?;
     let publish_interval = relay.publish_interval.max(1.0);
     let role_name = role.to_string();
-    let (identity_private, static_public) = {
+    let (identity_private, static_public, kem_public) = {
         let n = node.borrow();
-        (*n.handshake.identity_private_key(), n.handshake.public_key)
+        (*n.handshake.identity_private_key(), n.handshake.public_key, n.handshake.kem_public.clone())
     };
 
     std::thread::spawn(move || {
@@ -592,7 +591,7 @@ pub(crate) fn spawn_descriptor_publisher(node: &Rc<RefCell<RelayNode>>, relay: &
                     &[role_name.as_str()],
                     allium::DEFAULT_DESCRIPTOR_LIFETIME,
                     None,
-                    allium::directory::CreateOptions::default(),
+                    allium::directory::CreateOptions { pq_kem_public: kem_public.clone(), ..Default::default() },
                 ) {
                     Ok(descriptor) => {
                         // True only if every authority accepted the descriptor.
@@ -911,10 +910,15 @@ fn main() {
         None => None,
     };
 
+    // One ML-KEM key for all workers, new at every start: only the first worker
+    // publishes, and a hybrid CREATE must work whichever of them it reaches.
+    let kem_seed = std::sync::Arc::new(allium::handshake::new_kem_seed());
+
     let mut handles = Vec::with_capacity(workers);
     for shard in 0..workers {
         let role = cli.role.clone();
         let is_primary = shard == 0;
+        let kem_seed = kem_seed.clone();
         handles.push(std::thread::spawn(move || -> Result<(), String> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -923,9 +927,9 @@ fn main() {
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 match role {
-                    Role::Guard(args) => cmd_relay(args, "guard", master_key, is_primary).await,
-                    Role::Middle(args) => cmd_relay(args, "middle", master_key, is_primary).await,
-                    Role::Exit(args) => cmd_exit(args, master_key, is_primary).await,
+                    Role::Guard(args) => cmd_relay(args, "guard", master_key, &kem_seed, is_primary).await,
+                    Role::Middle(args) => cmd_relay(args, "middle", master_key, &kem_seed, is_primary).await,
+                    Role::Exit(args) => cmd_exit(args, master_key, &kem_seed, is_primary).await,
                 }
             })
         }));
@@ -973,10 +977,11 @@ fn announce_identity(node: &Rc<RefCell<RelayNode>>, name: &str, identity_file: &
     }
 }
 
-async fn cmd_relay(args: RelayArgs, default_name: &str, master_key: Option<[u8; 32]>, is_primary: bool) -> Result<(), String> {
+async fn cmd_relay(args: RelayArgs, default_name: &str, master_key: Option<[u8; 32]>, kem_seed: &[u8], is_primary: bool) -> Result<(), String> {
     let bind = parse_addr(&args.bind)?;
     let options = shard_relay_options(&args, default_name, master_key);
     let node = Rc::new(RefCell::new(RelayNode::new(options).map_err(|e| e.to_string())?));
+    node.borrow_mut().handshake.use_kem_seed(kem_seed).map_err(|e| e.to_string())?;
     if is_primary {
         spawn_descriptor_publisher(&node, &args, default_name)?;
     }
@@ -1004,7 +1009,7 @@ async fn cmd_relay(args: RelayArgs, default_name: &str, master_key: Option<[u8; 
 // serves ordinary CONNECT/RESOLVE/UDP-ASSOCIATE streams.
 // ---------------------------------------------------------------------------
 
-async fn cmd_exit(args: ExitArgs, master_key: Option<[u8; 32]>, is_primary: bool) -> Result<(), String> {
+async fn cmd_exit(args: ExitArgs, master_key: Option<[u8; 32]>, kem_seed: &[u8], is_primary: bool) -> Result<(), String> {
     let bind = parse_addr(&args.relay.bind)?;
     let mut options = shard_relay_options(&args.relay, "exit", master_key);
     options.require_identity = false;
@@ -1048,6 +1053,7 @@ async fn cmd_exit(args: ExitArgs, master_key: Option<[u8; 32]>, is_primary: bool
     egress.enable_stream_tracking();
 
     let node = Rc::new(RefCell::new(RelayNode::new(options).map_err(|e| e.to_string())?));
+    node.borrow_mut().handshake.use_kem_seed(kem_seed).map_err(|e| e.to_string())?;
     SocksExit::install(&node, Rc::new(tokio::sync::Mutex::new(egress)));
     if is_primary {
         spawn_descriptor_publisher(&node, &args.relay, "exit")?;

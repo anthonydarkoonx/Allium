@@ -1413,6 +1413,15 @@ fn cookie_for(secret: &[u8], source_ip: &str, window: i64) -> [u8; COOKIE_SIZE] 
     out
 }
 
+/// A fresh random seed for [`HandshakeRelay::use_kem_seed`]. Deliberately not
+/// derived from the identity key: a stolen identity file must not decapsulate
+/// recorded traffic.
+pub fn new_kem_seed() -> zeroize::Zeroizing<Vec<u8>> {
+    let mut seed = zeroize::Zeroizing::new(vec![0u8; crate::mlkem::SEED_SIZE]);
+    fill_random(&mut seed);
+    seed
+}
+
 /// Relay side of the X25519 (+ optional ML-KEM-768 hybrid) handshake.
 ///
 /// Holds a long-term X25519 private key and answers `CREATE` cells with
@@ -1546,6 +1555,23 @@ impl HandshakeRelay {
         self.kem_public = Some(ek.clone());
         self.kem_created_at = now;
         self.prune_kem_keys(now);
+        Ok(ek)
+    }
+
+    /// Replace this relay's ML-KEM keys with the one derived from `seed` (see
+    /// [`new_kem_seed`]) and return its public half. Workers that share one
+    /// address each have their own `HandshakeRelay`: giving them one seed
+    /// means the single published key works whichever of them a CREATE reaches.
+    pub fn use_kem_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, HandshakeError> {
+        use zeroize::Zeroize;
+        let (ek, dk) = crate::mlkem::keypair_from_seed(seed).map_err(|e| generic(e.to_string()))?;
+        for (_, (mut old, _)) in self.kem_keys.drain() {
+            old.zeroize();
+        }
+        let now = monotonic_now();
+        self.kem_keys.insert(crate::mlkem::key_id(&ek), (dk, now));
+        self.kem_public = Some(ek.clone());
+        self.kem_created_at = now;
         Ok(ek)
     }
 
@@ -2211,6 +2237,34 @@ mod tests {
         let keys = client.complete(&created.pack(), Some(77)).unwrap();
         assert_eq!(keys.aead_key_fwd, relay.keys.as_ref().unwrap().aead_key_fwd);
         assert_eq!(keys.aead_key_bwd, relay.keys.as_ref().unwrap().aead_key_bwd);
+    }
+
+    #[test]
+    fn test_workers_sharing_a_kem_seed_answer_each_others_hybrid_creates() {
+        clear_fake_registries();
+        let seed = new_kem_seed();
+        let mut published = relay_with_identity([16u8; IDENTITY_KEY_SIZE]);
+        let mut worker = relay_with_identity([16u8; IDENTITY_KEY_SIZE]);
+        // same static key, as workers of one relay have
+        worker.private = published.private;
+        worker.public_key = published.public_key;
+        let kem_public = published.use_kem_seed(&seed).unwrap();
+        assert_eq!(worker.use_kem_seed(&seed).unwrap(), kem_public);
+        assert_ne!(worker.use_kem_seed(&new_kem_seed()).unwrap(), kem_public);
+        worker.use_kem_seed(&seed).unwrap();
+
+        let mut client = HandshakeClient::new(DEFAULT_CIPHER_FOR_TESTS.to_string(), None, 1.0, Some(vec![published.identity_public]), false, false, Some(kem_public), true, fake_handshake_ops()).unwrap();
+        let mut reassembler = crate::createfrag::CreateReassembler::new(16);
+        let mut reassembled = None;
+        for d in &client.create(77, None).unwrap().datagrams().unwrap() {
+            let cell = Cell::from_bytes(d, true).unwrap();
+            if let Some(msg) = reassembler.push(&cell, ("127.0.0.1".to_string(), 9000)) {
+                reassembled = Some(msg);
+            }
+        }
+        let created = worker.respond_reassembled(&reassembled.expect("hybrid CREATE should reassemble"), None).unwrap();
+        let keys = client.complete(&created.pack(), Some(77)).unwrap();
+        assert_eq!(keys.aead_key_fwd, worker.keys.as_ref().unwrap().aead_key_fwd);
     }
 
     #[test]

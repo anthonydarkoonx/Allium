@@ -33,6 +33,7 @@ This file records what is fixed and what is still open from the internal review 
 These are known and not fixed in this release.
 
 **Directory and network**
+- **The authority holds at most 8 unfinished requests per IP address and silently drops more.** A publish with an ML-KEM key spans several cells, so many relays behind one address publishing at once can lose some until they retry. In the single-machine end-to-end test, 6 of 6 runs had a missed first publish, and none did with the limit raised.
 - **Extend timeouts under load.** A circuit occasionally gets no EXTENDED reply from the next hop. A client started right after the relays can also fail to extend to an exit; `testnet/start.sh` waits to avoid this.
 - **No proof of work** on hidden-service publishes or introductions (#8, #10).
 - **A sustained publish flood locks services out of the directory** (#8, R1).
@@ -45,7 +46,7 @@ These are known and not fixed in this release.
 - A relay on one worker uses one core, so a busy relay becomes CPU-bound sooner. Whether extra workers raise throughput has not been measured.
 
 **Post-quantum handshake**
-- **It is not in use.** Relays can answer the hybrid X25519 + ML-KEM-768 handshake, but `allium-relay-cli` publishes its descriptor without the ML-KEM key, so clients and services that take keys from the directory build classical X25519 hops. `README.md` and `DOCUMENTATION.md` describe the hybrid handshake as working.
+- **The ML-KEM key is not rotated** while a relay runs.
 - **`--require-pq` is not checked on hidden-service circuits**, and hidden-service directory lookups and publishes are classical on every hop.
 
 **Client**
@@ -86,7 +87,8 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
-- **The client uses an introduction point's post-quantum key** when its directory lists one. This has no effect until relays publish keys (above).
+- **Relays publish their ML-KEM key,** so circuits built from the directory now use the hybrid X25519 + ML-KEM-768 handshake. Until this change no relay published one and every such hop was classical. The key is new at every start and shared by a relay's workers; after a restart, a client with an older copy of the directory cannot use that relay until it fetches a new one. Checked by the end-to-end script (`--require-pq` download).
+- **The client uses an introduction point's post-quantum key** when its directory lists one.
 - **A client tries another rendezvous point when one is down** (up to 3 relays). It now builds the rendezvous circuit before sending the introduction. In VM tests with one exit relay stopped, 10 of 10 connections succeeded, 3 of them after a retry. **It also tries another introduction point** (up to 3) when one is down or refuses, with a new key and cookie each time. In VM tests with one of three introduction relays stopped, the connections that picked it went on through another. Giving up on a stopped relay took 26 s with `--timeout 8` (three attempts); longer waits seen in those tests were the test VMs freezing.
 - **A service replaces introduction points it has lost** (R3). It sends each one its registration again every `keepalive_interval` (90 s), gives it up after three unanswered checks, registers on another relay and republishes. In VM tests a stopped relay was replaced in about 100 s, and a restarted one was registered with again. Not covered: a relay that answers the checks but drops introductions, and an attacker who knocks introduction points over to make the service pick new relays (replacement is only slowed, by a delay of 30 s to 10 min).
 - **Relays and Authority moved to `curve25519-dalek` 5.1.0, `ed25519-dalek` 3.0.0 and `x25519-dalek` 3.0.0** (RUSTSEC-2026-0620). Version 4.1.3 used the faulty AVX-512 backend automatically when built with a nightly compiler on a CPU that has it. Unit, fuzz and Miri tests pass, existing identity key files give the same identities, and old and new programs interoperate on loopback. Also dropped the yanked `serde` crates and updated `pin-project-lite`.

@@ -15,6 +15,7 @@
 #      (a per-cell cost that grows with a circuit's age shows up here)
 #   5. a download and an upload through the hidden service, each many cells long, arrive unchanged
 #      (the service's circuits are longer than the others, so a cell holds less on them)
+#   6. a circuit built with --require-pq from the directory carries a download  (relays publish their ML-KEM key)
 #
 # Relays republish every 600 s (default 1200 s), not every 20 s: a client fetches the signed vote and then
 # the descriptors and keeps only descriptors the vote lists, so a relay that republishes between the two
@@ -117,6 +118,7 @@ AUTH_PORT=$BASE_PORT
 WEB_PORT=$((BASE_PORT + 1))
 SOCKS_PORT=$((BASE_PORT + 2))
 HS_SOCKS_PORT=$((BASE_PORT + 3))
+PQ_SOCKS_PORT=$((BASE_PORT + 4))
 G_PORT=$((BASE_PORT + 10))
 M_PORT=$((BASE_PORT + 11))   # three middles: +11 +12 +13
 X_PORT=$((BASE_PORT + 14))   # three exits:   +14 +15 +16
@@ -258,6 +260,18 @@ if [ -n "${ADDR:-}" ]; then
     fi
 else
     fail "hidden service: no address, so the large transfers were not tried"
+fi
+
+# ---- 6: post-quantum ------------------------------------------------------
+# The whole route and its keys come from the directory, and --require-pq refuses a classical hop.
+start pqsocks "$CLIENT_BIN" client --authority "$AUTH" --allow-unpinned-authority --min-guard-age 0 --require-pq \
+    --socks-port "$PQ_SOCKS_PORT" --timeout 8
+wait_for "$W/pqsocks.log" "SOCKS5 proxy listening" 60 || sleep 5
+curl -s --max-time 120 --socks5-hostname "127.0.0.1:$PQ_SOCKS_PORT" -o "$W/pq.bin" "http://127.0.0.1:$WEB_PORT/medium.bin"
+if cmp -s "$W/pq.bin" "$W/www/medium.bin" && ! grep -q "classical" "$W/pqsocks.log"; then
+    pass "post-quantum: a download through a --require-pq circuit arrived unchanged"
+else
+    fail "post-quantum: --require-pq could not carry a download"; tail -6 "$W/pqsocks.log" | cut -c1-200
 fi
 
 echo
