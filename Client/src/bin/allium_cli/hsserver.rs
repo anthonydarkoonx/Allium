@@ -761,6 +761,7 @@ fn serve_rendezvous(
             return;
         }
     };
+    owned.set_keepalive(args.keepalive_interval.unwrap_or(90.0));
 
     let mut reassembler = HsReassembler::new(64);
     let join = match encode_rendezvous_join(&cookie) {

@@ -145,7 +145,10 @@ pub(crate) fn hs_receive_message(circuit: &OwnedCircuit, reassembler: &mut HsRea
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply within timeout"));
         }
-        if !crate::transport::wait_readable(circuit.raw_fd(), remaining)? {
+        // Both ends of a rendezvous sit in this loop for as long as the tunnel
+        // is open, so the keepalive goes from here.
+        let wait = circuit.keepalive_if_due().map_or(remaining, |due| due.min(remaining));
+        if !crate::transport::wait_readable(circuit.raw_fd(), wait)? {
             continue; // plain timeout on this wait -- recheck the overall deadline
         }
         let raw = {
@@ -493,6 +496,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     ];
     let owned = build_generic_circuit_owned(rendezvous_sock, rendezvous_hops, timeout_dur, retries, Some(rp_trust), "client-rendezvous".to_string(), Some(kem_keys))
         .map_err(|e| CliExit::error(format!("client: {e}")))?;
+    owned.set_keepalive(args.keepalive_interval.unwrap_or(90.0));
 
     let mut reassembler = HsReassembler::new(64);
     say(&format!("client: joining rendezvous with cookie {}...", &hex_encode(&cookie)[..12.min(hex_encode(&cookie).len())]));
