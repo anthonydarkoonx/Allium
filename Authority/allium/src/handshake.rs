@@ -867,8 +867,10 @@ impl HandshakeOps {
 }
 
 fn real_x25519_generate() -> [u8; PUBLIC_KEY_SIZE] {
-    use x25519_dalek::StaticSecret;
-    StaticSecret::random_from_rng(rand_core::OsRng).to_bytes()
+    use rand_core::RngCore;
+    let mut secret = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut secret);
+    secret
 }
 fn real_x25519_public(private: &[u8; PUBLIC_KEY_SIZE]) -> [u8; PUBLIC_KEY_SIZE] {
     use x25519_dalek::{PublicKey, StaticSecret};

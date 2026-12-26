@@ -83,6 +83,7 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **Relays and Authority moved to `curve25519-dalek` 5.1.0, `ed25519-dalek` 3.0.0 and `x25519-dalek` 3.0.0** (RUSTSEC-2026-0620). Version 4.1.3 used the faulty AVX-512 backend automatically when built with a nightly compiler on a CPU that has it. Unit, fuzz and Miri tests pass, existing identity key files give the same identities, and old and new programs interoperate on loopback. Also dropped the yanked `serde` crates and updated `pin-project-lite`.
 - **`curve25519-dalek` 5.0.0 → 5.1.0 in the Client** (RUSTSEC-2026-0620, wrong results from the AVX-512 backend). Version 5.0.0 used that backend only with explicit build flags.
 - **Long hidden-service transfers are no longer cut off after about 5 minutes.** Relays drop a circuit that has sent nothing forward for their idle timeout (300 s), and data coming back does not count, so a download lost its circuit partway. Both ends of a rendezvous now send a padding cell every `keepalive_interval` (90 s). A 16 MB download that used to stop near 10 MB now completes. If the local application stops reading for several minutes, no keepalive is sent; this case was not tested.
 - **Hidden-service downloads no longer overflow the client's receive buffer.** Sockets for hidden-service and directory circuits used the OS default buffer. In VM tests 6 of 10 downloads of 200 KB arrived intact before the change and 10 of 10 after it, with no packets dropped.

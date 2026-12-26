@@ -55,8 +55,8 @@ subtle = "2.6"
 # session AEAD/MAC keys, per-hop layer keys, and relay/service identity
 # private keys -- is wiped on drop too, not just the third-party crates'.
 zeroize = "1"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+ed25519-dalek = { version = "3" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 tokio = { version = "1", features = ["full"] }
 # Needed only to set SO_REUSEADDR / SO_RCVBUF on the UDP socket in
