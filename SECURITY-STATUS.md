@@ -1,4 +1,4 @@
-# Security status of Allium v12.01
+# Security status of Allium v12.02
 
 This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
