@@ -167,6 +167,7 @@ const CLIENT_SERVICE: &[&str] = &["client", "service"];
 const CLIENT_ONLY: &[&str] = &["client"];
 const EXIT_ONLY: &[&str] = &["exit"];
 const SERVICE_ONLY: &[&str] = &["service"];
+const CLIENT_AND_SERVICE: &[&str] = &["client", "service"];
 
 struct Directive {
     canonical: &'static str,
@@ -237,7 +238,7 @@ const DIRECTIVES: &[Directive] = &[
         roles: CLIENT_ONLY,
     },
     Directive { canonical: "connectattempts", rel_path: "connect_attempts", kind: Kind::Int, roles: CLIENT_ONLY },
-    Directive { canonical: "requirepostquantum", rel_path: "require_pq", kind: Kind::Bool, roles: CLIENT_ONLY },
+    Directive { canonical: "requirepostquantum", rel_path: "require_pq", kind: Kind::Bool, roles: CLIENT_AND_SERVICE },
     Directive { canonical: "connecttimeout", rel_path: "connect_timeout", kind: Kind::Float, roles: CLIENT_ONLY },
     Directive { canonical: "trustguard", rel_path: "trust.guard", kind: Kind::Str, roles: CLIENT_SERVICE },
     Directive { canonical: "trustmiddle", rel_path: "trust.middle", kind: Kind::Str, roles: CLIENT_SERVICE },

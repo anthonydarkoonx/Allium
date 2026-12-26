@@ -344,6 +344,7 @@ fn apply_service(args: &mut Args, config: &Table) -> Result<(), CliExit> {
     // caller giving neither --hidden-service-dir nor --identity-file still
     // gets a real, dedicated directory to default into next, rather than a
     // bare CWD-relative filename with no directory-hardening step at all.
+    args.require_pq = Some(resolve_bool(args.require_pq, cfg_bool(&service, "require_pq"), false));
     args.name = resolve_str(args.name.clone(), cfg_str(&service, "name"), Some("service"));
     args.hidden_service_dir =
         resolve_str(args.hidden_service_dir.clone(), cfg_str(&service, "hidden_service_dir"), None);

@@ -44,7 +44,7 @@ The guide was checked against the v11.43 source and binaries, and updated for la
 
 A circuit always has three hops. Every hop speaks **UDP**: the authority, the relays and the client all use UDP, so firewalls must allow UDP, not TCP, on the ports you choose. Traffic is split into fixed-size 1192-byte cells (an 8-byte header: circuit id, command, length and a reserved byte, then a 1184-byte payload buffer). Which relay is next, and the final destination, are carried inside each hop's encrypted layer, so a relay only learns its neighbours.
 
-Per-hop keys come from a handshake that combines X25519 with ML-KEM-768 (a post-quantum KEM). The client's default cipher is ChaCha20-Poly1305. With `--require-pq` the client refuses any hop that cannot do the post-quantum half.
+Per-hop keys come from a handshake that combines X25519 with ML-KEM-768 (a post-quantum KEM). The client's default cipher is ChaCha20-Poly1305. With `--require-pq` a client or a hidden service refuses any hop that cannot do the post-quantum half. The one exception is the directory authority: nobody learns its ML-KEM key, so the directory fetch, and the last hop of the circuit that looks up or publishes a hidden-service descriptor, are classical. Because the keys come from relay descriptors, a route given by hand (`--guard`, `--middle`) has none and is refused for hidden services. A service also needs ML-KEM keys on the relays it uses as vanguards.
 
 ### Identities and pinning
 
@@ -309,7 +309,7 @@ The client parses its own arguments; it has no `-h`. The `--config PATH` (or `-f
 | `--trust-guard`, `--trust-middle`, `--trust-exit` | none | Pin hop identities (comma-separated 32-byte hex keys) |
 | `--socks-port N` | 9050 | Local SOCKS5 port |
 | `--isolate-by-destination` | off | One circuit per first-party site (see 6.4) |
-| `--require-pq` | off | Refuse a hop that is classical-only |
+| `--require-pq` | off | Refuse a hop that is classical-only (the authority's excepted) |
 | `--allow-udp` | off | Enable SOCKS5 UDP ASSOCIATE (the exit also needs `--allow-udp-ports`) |
 | `--min-guard-age SECONDS` | 21600 | Minimum directory history for an unpinned guard. `0` turns the check off |
 | `--state-file PATH` | `~/.allium/state` | Where the chosen guard and guard history are kept. `""` disables persistence |
@@ -402,6 +402,7 @@ Any hostname ending in `.allium` is routed to the hidden service automatically. 
 | `--trust-guard`, `--trust-middle` | none | Pin hop identities |
 | `--min-guard-age SECONDS` | 21600 | As for the client |
 | `--intro-count N` | 3 | Number of introduction points |
+| `--require-pq` | off | Refuse a hop that is classical-only (the authority's excepted) |
 | `--publish-interval SECONDS` | 1200 | How often to republish the descriptor |
 | `--timeout`, `--retries`, `--keepalive-interval` | 5, 2, 90 | As for the client |
 | `--allow-short-rendezvous` | off | Allow a rendezvous circuit with no extra hop when none is available. Off because a hostile rendezvous point could then learn the service's fixed middle relay |
@@ -514,7 +515,7 @@ RequirePostQuantum 1
 | `UseCongestionControl` | client | the opposite of `--no-congestion` |
 | `AllowUdp` | client | `--allow-udp` |
 | `IsolateByDestination` | client | `--isolate-by-destination` |
-| `RequirePostQuantum` | client | `--require-pq` |
+| `RequirePostQuantum` | client, service | `--require-pq` |
 | `ConnectAttempts`, `ConnectTimeout` | client | `--connect-attempts`, `--connect-timeout` |
 | `FetchOnion`, `FetchOnionPath` | client | `--fetch-onion`, `--fetch-onion-path` |
 | `StateFile` | client | `--state-file` |

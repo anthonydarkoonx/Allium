@@ -38,7 +38,7 @@ use crate::args::Args;
 use crate::cli_error::CliExit;
 use crate::dirclient::{
     build_generic_circuit, build_generic_circuit_owned, cached_relay_directory, dir_round_trip_over_circuit, refresh_relay_directory,
-    resolve_entry_hops,
+    resolve_entry_hops, usable_under_require_pq,
 };
 use crate::helpers::{hex_encode, primary_authority, say, split_trust_keys};
 use crate::owned_circuit::OwnedCircuit;
@@ -322,7 +322,9 @@ fn pick_rendezvous_relay(
     // Use the shared, periodically-refreshed cache instead (see its doc
     // comment in `dirclient.rs`).
     let directory = cached_relay_directory(args, "client")?;
-    let reachable: Vec<RelayDescriptor> = directory.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat()).collect();
+    let require_pq = args.require_pq.unwrap_or(false);
+    let reachable: Vec<RelayDescriptor> =
+        directory.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat() && usable_under_require_pq(require_pq, d)).collect();
     choose_rendezvous_relay(reachable, avoid, failed)
         .ok_or_else(|| CliExit::error("client: no live exit-capable relay available to act as a rendezvous point"))
 }
@@ -550,7 +552,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
                 ("middle".to_string(), middle_addr.clone()),
                 ("rendezvous".to_string(), (rp.host.clone(), rp.port)),
             ];
-            build_generic_circuit_owned(sock, hops, timeout_dur, retries, Some(rp_trust), "client-rendezvous".to_string(), Some(kem_keys))
+            build_generic_circuit_owned(sock, hops, timeout_dur, retries, Some(rp_trust), "client-rendezvous".to_string(), Some(kem_keys), args.require_pq.unwrap_or(false))
                 .map_err(|e| CliExit::error(format!("client: {e}")))
         },
     )?;
@@ -571,7 +573,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
                 ("middle".to_string(), middle_addr.clone()),
                 ("intro".to_string(), (intro.host.clone(), intro.port)),
             ];
-            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(intro_kem_keys(&args.kem_keys, &directory, intro)))
+            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(intro_kem_keys(&args.kem_keys, &directory, intro)), args.require_pq.unwrap_or(false))
                 .map_err(|e| CliExit::error(format!("client: {e}")))?;
 
             // New for every attempt: an introduction that got through although

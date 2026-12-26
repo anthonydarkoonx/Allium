@@ -1248,7 +1248,10 @@ pub fn dir_round_trip_over_circuit(
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     set_large_rcvbuf(&sock);
     let hops = vec![("guard".to_string(), guard_addr), ("middle".to_string(), middle_addr), ("authority".to_string(), authority_addr.clone())];
-    let builder = build_generic_circuit(&sock, &hops, Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT), 1, Some(trusted), label, None)?;
+    // The entry hops' ML-KEM keys, as `resolve_entry_hops` learned them.
+    let require_pq = args.require_pq.unwrap_or(false);
+    let builder =
+        build_generic_circuit(&sock, &hops, Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT), 1, Some(trusted), label, Some(args.kem_keys.clone()), require_pq)?;
     let mut builder = builder;
     for wire_bytes in fragment_message(request_bytes, DEFAULT_MTU) {
         builder.send(&wire_bytes, authority_addr.clone(), EncryptOptions::default())?;
@@ -1280,6 +1283,7 @@ pub fn build_generic_circuit<'a>(
     trusted: Option<HashMap<String, Vec<[u8; 32]>>>,
     label: &str,
     kem_keys: Option<HashMap<String, Vec<u8>>>,
+    require_pq: bool,
 ) -> Result<CircuitBuilder<'a>, DirClientError> {
     if hops.is_empty() {
         return Err(DirClientError("hops must be non-empty".to_string()));
@@ -1296,6 +1300,7 @@ pub fn build_generic_circuit<'a>(
     }
     let kem_keys: HashMap<String, Vec<u8>> =
         kem_keys.unwrap_or_default().into_iter().filter(|(_, v)| !v.is_empty()).collect();
+    check_post_quantum(require_pq, hops, &kem_keys)?;
     let classical: Vec<String> =
         hops.iter().map(|(n, _)| n.clone()).filter(|n| !kem_keys.contains_key(n)).collect();
     if !kem_keys.is_empty() && !classical.is_empty() {
@@ -1328,6 +1333,33 @@ pub fn build_generic_circuit<'a>(
     Ok(builder)
 }
 
+/// What `--require-pq` demands of a circuit: an ML-KEM key for every hop, so
+/// that none is classical. Checked before anything is sent.
+///
+/// The one exception is the hop named `"authority"`: a client learns only the
+/// authority's identity key, not an ML-KEM key, so that hop (like the plain
+/// relay-directory fetch) is classical.
+fn check_post_quantum(require_pq: bool, hops: &[(String, Addr)], kem_keys: &HashMap<String, Vec<u8>>) -> Result<(), DirClientError> {
+    if !require_pq {
+        return Ok(());
+    }
+    let classical: Vec<&str> =
+        hops.iter().map(|(n, _)| n.as_str()).filter(|n| *n != "authority" && !kem_keys.contains_key(*n)).collect();
+    if classical.is_empty() {
+        return Ok(());
+    }
+    Err(DirClientError(format!(
+        "--require-pq is set but no post-quantum (ML-KEM) key is known for {} -- use --authority so keys come from \
+         signed descriptors, or drop --require-pq",
+        classical.join(", ")
+    )))
+}
+
+/// Whether a relay may be chosen at all under `--require-pq` (or without it).
+pub fn usable_under_require_pq(require_pq: bool, relay: &RelayDescriptor) -> bool {
+    !require_pq || relay.pq_kem_public().is_some()
+}
+
 /// [`build_generic_circuit`], but taking (and keeping) ownership of `sock`
 /// instead of borrowing it -- wraps the result in [`OwnedCircuit`] so it is
 /// `'static` and can outlive the caller's stack frame. Every caller that
@@ -1343,9 +1375,10 @@ pub fn build_generic_circuit_owned(
     trusted: Option<HashMap<String, Vec<[u8; 32]>>>,
     label: String,
     kem_keys: Option<HashMap<String, Vec<u8>>>,
+    require_pq: bool,
 ) -> Result<crate::owned_circuit::OwnedCircuit, DirClientError> {
     crate::owned_circuit::OwnedCircuit::new(sock, move |static_sock| {
-        build_generic_circuit(static_sock, &hops, timeout, retries, trusted, &label, kem_keys)
+        build_generic_circuit(static_sock, &hops, timeout, retries, trusted, &label, kem_keys, require_pq)
     })
 }
 
@@ -2129,5 +2162,17 @@ mod tests {
         dir.publish(exit).unwrap();
         let picked = dir.select_route(SelectRouteOptions { hops: 2, seed: Some(1), ..Default::default() }).unwrap();
         assert_eq!(picked[0].identity_public, guard.identity_public);
+    }
+
+    #[test]
+    fn require_pq_refuses_any_classical_hop_except_the_authoritys() {
+        let addr: Addr = ("127.0.0.1".to_string(), 1);
+        let hops: Vec<(String, Addr)> = ["guard", "middle", "authority"].iter().map(|n| (n.to_string(), addr.clone())).collect();
+        let mut keys = HashMap::from([("guard".to_string(), vec![1u8; 4])]);
+        let error = check_post_quantum(true, &hops, &keys).unwrap_err().to_string();
+        assert!(error.contains("for middle --"), "{error}");
+        keys.insert("middle".to_string(), vec![2u8; 4]);
+        assert!(check_post_quantum(true, &hops, &keys).is_ok());
+        assert!(check_post_quantum(false, &hops, &HashMap::new()).is_ok());
     }
 }

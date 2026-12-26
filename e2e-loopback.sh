@@ -16,6 +16,7 @@
 #   5. a download and an upload through the hidden service, each many cells long, arrive unchanged
 #      (the service's circuits are longer than the others, so a cell holds less on them)
 #   6. a circuit built with --require-pq from the directory carries a download  (relays publish their ML-KEM key)
+#   7. a hidden service is reached with --require-pq on both the service and the client
 #
 # Relays republish every 600 s (default 1200 s), not every 20 s: a client fetches the signed vote and then
 # the descriptors and keeps only descriptors the vote lists, so a relay that republishes between the two
@@ -272,6 +273,25 @@ if cmp -s "$W/pq.bin" "$W/www/medium.bin" && ! grep -q "classical" "$W/pqsocks.l
     pass "post-quantum: a download through a --require-pq circuit arrived unchanged"
 else
     fail "post-quantum: --require-pq could not carry a download"; tail -6 "$W/pqsocks.log" | cut -c1-200
+fi
+
+# ---- 7: post-quantum hidden service ---------------------------------------
+# A second service and a fresh client, both taking their routes and keys from the directory.
+pq_common=(--authority "$AUTH" --allow-unpinned-authority --min-guard-age 0 --require-pq --timeout 8)
+start pqservice "$CLIENT_BIN" service "${pq_common[@]}" --hidden-service-port "127.0.0.1:$WEB_PORT" \
+    --identity-file "$W/pqsvc.key" --hidden-service-dir "$W/hs3"
+if wait_for "$W/pqservice.log" "published descriptor for" 120; then
+    PQ_ADDR="$(grep -m1 "published descriptor for" "$W/pqservice.log" | grep -o '[a-z2-7]*\.allium')"
+    PQ_OUT="$(timeout 150 "$CLIENT_BIN" client "${pq_common[@]}" --fetch-onion "$PQ_ADDR" --fetch-onion-path / 2>&1)"
+    # the authority's hop is the one classical hop --require-pq allows
+    classical_hops="$( { echo "$PQ_OUT"; cat "$W/pqservice.log"; } | grep "classical" | grep -vc "known for authority --" )"
+    if echo "$PQ_OUT" | grep -q "hello from the hidden service" && [ "$classical_hops" = 0 ]; then
+        pass "post-quantum: a hidden service was reached with --require-pq on both sides"
+    else
+        fail "post-quantum: the hidden service could not be reached with --require-pq"; echo "$PQ_OUT" | tail -6 | cut -c1-200
+    fi
+else
+    fail "post-quantum: the --require-pq service never published"; tail -6 "$W/pqservice.log" | cut -c1-200
 fi
 
 echo

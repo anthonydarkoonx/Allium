@@ -1028,6 +1028,7 @@ impl CircuitPool {
                 Some(trusted),
                 label.clone(),
                 Some(args.kem_keys.clone()),
+                args.require_pq.unwrap_or(false),
             )
             .map_err(|e| e.to_string())?
         };
@@ -1137,6 +1138,7 @@ impl CircuitPool {
             Some(trusted),
             label.to_string(),
             Some(kem_keys),
+            require_pq,
         )
         .map_err(|e| e.to_string())
     }

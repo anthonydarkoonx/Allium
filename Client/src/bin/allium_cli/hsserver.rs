@@ -44,7 +44,7 @@ use crate::args::Args;
 use crate::cli_error::CliExit;
 use allium::dirwire::{decode_hs3_publish_reply, encode_hs3_publish_request};
 
-use crate::dirclient::{build_generic_circuit_owned, dir_round_trip_over_circuit, fetch_relay_directory, resolve_entry_hops};
+use crate::dirclient::{build_generic_circuit_owned, dir_round_trip_over_circuit, fetch_relay_directory, resolve_entry_hops, usable_under_require_pq};
 use crate::helpers::{parse_addr, primary_authority, say, sleep_or_wake, split_trust_keys};
 use crate::hsclient::{hs_receive_message, hs_send_over_builder};
 use crate::owned_circuit::OwnedCircuit;
@@ -377,7 +377,7 @@ fn register_intro_point(
         (relay_descriptor.host.clone(), relay_descriptor.port),
         relay_descriptor.pq_kem_public().map(|pq| pq.to_vec()),
     )?;
-    let owned = build_generic_circuit_owned(sock, path.hops, timeout, retries, Some(path.trust), "service-intro".to_string(), Some(path.kem_keys))
+    let owned = build_generic_circuit_owned(sock, path.hops, timeout, retries, Some(path.trust), "service-intro".to_string(), Some(path.kem_keys), args.require_pq.unwrap_or(false))
         .map_err(|e| e.to_string())?;
 
     // Sign and register with a key derived just for this intro point,
@@ -623,7 +623,9 @@ fn keep_intro_point(
         let _one_at_a_time = replacing.lock().unwrap_or_else(|e| e.into_inner());
         let live_directory = crate::dirclient::cached_relay_directory(&args, "service").ok();
         let directory_now: &Directory = live_directory.as_deref().unwrap_or(&directory);
-        let candidates: Vec<RelayDescriptor> = directory_now.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat()).collect();
+        let require_pq = args.require_pq.unwrap_or(false);
+        let candidates: Vec<RelayDescriptor> =
+            directory_now.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat() && usable_under_require_pq(require_pq, d)).collect();
         let in_use: Vec<Vec<u8>> = set.snapshot().iter().map(|c| c.descriptor.identity_public.clone()).collect();
         let Some(relay) = pick_intro_replacement(&candidates, &in_use, failed.as_deref(), secure_index) else {
             say("service: no unused relay is available as an introduction point; will try again");
@@ -949,7 +951,7 @@ fn serve_rendezvous(
         middle_addr,
         rp_identity_arr,
         (rp_host, rp_port),
-        None,
+        directory_for_layers.get(&rp_identity).and_then(RelayDescriptor::pq_kem_public).map(<[u8]>::to_vec),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -967,7 +969,7 @@ fn serve_rendezvous(
     let timeout = args.timeout.unwrap_or(5.0);
     let timeout_dur = Duration::from_secs_f64(timeout);
     let retries = args.retries.unwrap_or(0).max(0) as u32;
-    let owned = match build_generic_circuit_owned(sock, path.hops, timeout_dur, retries, Some(path.trust), "service-rendezvous".to_string(), Some(path.kem_keys)) {
+    let owned = match build_generic_circuit_owned(sock, path.hops, timeout_dur, retries, Some(path.trust), "service-rendezvous".to_string(), Some(path.kem_keys), args.require_pq.unwrap_or(false)) {
         Ok(o) => o,
         Err(e) => {
             say(&format!("service: rendezvous handling failed: {e}"));
@@ -1331,7 +1333,9 @@ fn run_service(args: &mut Args) -> Result<(), CliExit> {
     // can be checked against it, not just the introduction points chosen
     // here at startup.
     let directory = fetch_relay_directory(args, "service")?;
-    let mut candidates: Vec<RelayDescriptor> = directory.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat()).collect();
+    let require_pq = args.require_pq.unwrap_or(false);
+    let mut candidates: Vec<RelayDescriptor> =
+        directory.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat() && usable_under_require_pq(require_pq, d)).collect();
     if candidates.is_empty() {
         return Err(CliExit::error("service: no live exit-capable relay available to serve as an introduction point"));
     }

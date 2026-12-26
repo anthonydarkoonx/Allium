@@ -305,6 +305,7 @@ fn parse_service(tokens: &[String], args: &mut Args) -> Result<(), CliExit> {
                 let v = take_value(tokens, &mut i, flag, inline)?;
                 args.retries = Some(parse_int(flag, &v)?);
             }
+            "--require-pq" => args.require_pq = Some(true),
             "--keepalive-interval" => {
                 let v = take_value(tokens, &mut i, flag, inline)?;
                 args.keepalive_interval = Some(parse_float(flag, &v)?);
@@ -354,6 +355,12 @@ mod tests {
     fn supports_equals_form() {
         let args = parse_args(&toks(&["echo", "--bind=0.0.0.0:9100"])).unwrap();
         assert_eq!(args.bind.as_deref(), Some("0.0.0.0:9100"));
+    }
+
+    #[test]
+    fn a_service_accepts_require_pq() {
+        assert_eq!(parse_args(&toks(&["service", "--require-pq"])).unwrap().require_pq, Some(true));
+        assert_eq!(parse_args(&toks(&["service"])).unwrap().require_pq, None);
     }
 
     #[test]

@@ -64,7 +64,7 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 
 - **UDP end to end.** Fixed-size 1192-byte cells, cell-level reliability and congestion control.
 - **Encrypted layer headers.** The next relay and the final destination travel inside each hop's encrypted layer, so a tap between two relays sees only sequence numbers, lengths and ciphertext.
-- **Hybrid post-quantum handshake.** X25519 plus ML-KEM-768 on circuits built from the directory, for relays that publish an ML-KEM key. `--require-pq` makes the SOCKS client refuse a classical-only hop on ordinary circuits (not yet on [hidden-service circuits](#current-limits)).
+- **Hybrid post-quantum handshake.** X25519 plus ML-KEM-768 on circuits built from the directory, for relays that publish an ML-KEM key. `--require-pq` makes a client or a hidden service refuse a classical-only hop, except the [directory authority's](#current-limits).
 - **Pinned identities.** Clients pin the authority's Ed25519 key with `--trust-authority`, and the binaries refuse to run unpinned unless you pass `--allow-unpinned-authority`.
 - **Guard rules.** The client keeps its guard across restarts and will not accept a brand-new relay as an unpinned guard until it has seen it for `--min-guard-age` (default six hours).
 - **Optional stream isolation.** `--isolate-by-destination` gives each first-party site its own circuit. It is off by default.
@@ -76,7 +76,7 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 ## Current limits
 
 - **Hidden services are slow and fragile.** Throughput is in the tens of KB/s, and lost data is not resent, so one lost cell breaks the connection.
-- **Not everything is post-quantum.** `--require-pq` is not checked on hidden-service circuits, and hidden-service descriptor lookups and publishes use the classical handshake.
+- **Not everything is post-quantum.** The hop to the directory authority is always classical, including for hidden-service descriptor lookups and publishes.
 - **No proof of work** on hidden-service publishes or introductions.
 - **Upgrade relays and the authority together with the client** to get the behaviour described here. A relay running older code publishes no ML-KEM key.
 
