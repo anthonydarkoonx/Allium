@@ -20,7 +20,7 @@ A client builds a three-hop circuit (guard → middle → exit) and opens a loca
 
 ## Quick start
 
-You need Linux, Rust 1.85 or newer, and `curl`.
+You need Linux, Rust 1.89 or newer, and `curl`.
 
 ```bash
 ./build.sh all --release       # verifies the vendor trees first, then builds all three crates
@@ -64,20 +64,29 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 
 - **UDP end to end.** Fixed-size 1192-byte cells, cell-level reliability and congestion control.
 - **Encrypted layer headers.** The next relay and the final destination travel inside each hop's encrypted layer, so a tap between two relays sees only sequence numbers, lengths and ciphertext.
-- **Hybrid post-quantum handshake.** X25519 plus ML-KEM-768; `--require-pq` makes the client refuse a classical-only hop.
+- **Hybrid post-quantum handshake.** X25519 plus ML-KEM-768 on circuits built from the directory, for relays that publish an ML-KEM key. `--require-pq` makes the SOCKS client refuse a classical-only hop on ordinary circuits (not yet on [hidden-service circuits](#current-limits)).
 - **Pinned identities.** Clients pin the authority's Ed25519 key with `--trust-authority`, and the binaries refuse to run unpinned unless you pass `--allow-unpinned-authority`.
 - **Guard rules.** The client keeps its guard across restarts and will not accept a brand-new relay as an unpinned guard until it has seen it for `--min-guard-age` (default six hours).
 - **Optional stream isolation.** `--isolate-by-destination` gives each first-party site its own circuit. It is off by default.
-- **Hidden services.** Blinded, encrypted descriptors, introduction and rendezvous points, vanguards, and optional client authorization (only listed clients can find the service).
+- **Hidden services.** Blinded, encrypted descriptors, introduction and rendezvous points, vanguards, and optional client authorization (only listed clients can find the service). A service replaces introduction points it has lost, and a client tries another introduction or rendezvous point when one fails.
 - **Exit policy.** A port allow-list, and a block on private, loopback and link-local destinations.
-- **A directory authority that resists flooding.** Per-subnet rate and relay limits, a descriptor cap, and an allowlist mode (`--authorities`).
+- **Flood limits on the directory authority.** Per-subnet rate and relay limits, a descriptor cap, and an allowlist mode (`--authorities`). A sustained publish flood can still lock hidden services out.
 - **Hash-pinned, vendored dependencies** for every crate, checked before every build. Builds never touch the network.
+
+## Current limits
+
+- **Hidden services are slow and fragile.** Throughput is in the tens of KB/s, and lost data is not resent, so one lost cell breaks the connection.
+- **Not everything is post-quantum.** `--require-pq` is not checked on hidden-service circuits, and hidden-service descriptor lookups and publishes use the classical handshake.
+- **No proof of work** on hidden-service publishes or introductions.
+- **Upgrade relays and the authority together with the client** to get the behaviour described here. A relay running older code publishes no ML-KEM key.
+
+The full list is in [`SECURITY-STATUS.md`](SECURITY-STATUS.md#still-open).
 
 ## Testing
 
 ```bash
 (cd Client && cargo test --release)       # likewise Relays/ and Authority/
-./e2e-loopback.sh                         # authority, relays, hidden service, throughput
+./e2e-loopback.sh                         # authority, relays, hidden service, throughput, post-quantum
 ./e2e-guard-history.sh                    # guard-age policy
 ./e2e-hs-publish-load.sh                  # 24 hidden services publishing through one middle
 ./ci-check.sh                             # vendor check, locked builds, cargo audit, cargo deny

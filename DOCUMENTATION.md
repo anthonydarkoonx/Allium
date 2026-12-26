@@ -69,7 +69,7 @@ A client does not accept a brand-new relay as its guard. It only picks an unpinn
 
 ## 2. Building
 
-You need Rust 1.85 or newer on Linux. Nothing else is required to build.
+You need Rust 1.89 or newer on Linux. Nothing else is required to build.
 
 ```bash
 ./build.sh all --release       # or: client | relays | authority
