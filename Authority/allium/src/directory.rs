@@ -1623,8 +1623,10 @@ pub fn fetch_relay_directory(addresses: &[Addr], trusted: Option<Vec<[u8; KEY_LE
 const MAX_PENDING_DIR_REASSEMBLERS: usize = 256;
 /// Most in-flight requests one peer address may hold at once. Return
 /// routability (on by default) means the peer has to be a real address, so
-/// this bounds what any one host can pin.
-const MAX_PENDING_DIR_REASSEMBLERS_PER_PEER: usize = 8;
+/// this bounds what any one host can pin. It has to leave room for several
+/// relays behind one address publishing at once: a publish carrying an ML-KEM
+/// key spans more than one cell, and a request over the limit is dropped.
+const MAX_PENDING_DIR_REASSEMBLERS_PER_PEER: usize = 32;
 
 /// How often the authority drops expired relay and hidden-service
 /// descriptors. Nothing ran `prune()` in production, so expired entries
@@ -2819,6 +2821,20 @@ mod tests {
         assert_eq!(t.per_peer.get("10.0.0.1").copied(), Some(MAX_PENDING_DIR_REASSEMBLERS_PER_PEER));
         // another peer is unaffected by the first one's flood
         assert!(t.push(&dir_key("10.0.0.2", 1), &dir_frag(0, true, b"hi".to_vec())).is_some());
+    }
+
+    #[test]
+    fn test_dir_requests_from_many_relays_behind_one_address_all_complete() {
+        let mut t = DirRequestReassemblers::default();
+        // every first cell arrives before any second one
+        for id in 0..32u32 {
+            assert!(t.push(&dir_key("10.0.0.1", id), &dir_frag(0, false, vec![1u8; 900])).is_none());
+        }
+        for id in 0..32u32 {
+            let done = t.push(&dir_key("10.0.0.1", id), &dir_frag(900, true, vec![2u8; 500]));
+            assert_eq!(done.map(|m| m.len()), Some(1400), "request {id}");
+        }
+        assert!(t.map.is_empty() && t.per_peer.is_empty());
     }
 
     #[test]

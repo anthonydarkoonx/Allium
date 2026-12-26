@@ -33,7 +33,7 @@ This file records what is fixed and what is still open from the internal review 
 These are known and not fixed in this release.
 
 **Directory and network**
-- **The authority holds at most 8 unfinished requests per IP address and silently drops more.** A publish with an ML-KEM key spans several cells, so many relays behind one address publishing at once can lose some until they retry. In the single-machine end-to-end test, 6 of 6 runs had a missed first publish, and none did with the limit raised.
+- **The authority holds at most 32 unfinished requests per IP address and silently drops more** (8 until relays began publishing ML-KEM keys, which made a publish span several cells and caused missed first publishes in the single-machine test).
 - **Extend timeouts under load.** A circuit occasionally gets no EXTENDED reply from the next hop. A client started right after the relays can also fail to extend to an exit; `testnet/start.sh` waits to avoid this.
 - **No proof of work** on hidden-service publishes or introductions (#8, #10).
 - **A sustained publish flood locks services out of the directory** (#8, R1).
