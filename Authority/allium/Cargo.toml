@@ -1,6 +1,6 @@
 [package]
 name = "allium"
-version = "12.0.0"
+version = "12.1.0"
 edition = "2021"
 
 # NOTE (Dependency policy, 2026-09-25 update): the "no network access to
