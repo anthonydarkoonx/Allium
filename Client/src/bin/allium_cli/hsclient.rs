@@ -374,6 +374,40 @@ fn build_to_rendezvous<T>(
     Err(last_error.expect("RENDEZVOUS_ATTEMPTS is at least one"))
 }
 
+/// Introduction points to try before giving a connection up. One that has just
+/// gone down stays in the descriptor until the service replaces it.
+const INTRO_ATTEMPTS: usize = 3;
+
+/// Ask for an introduction through `first`, moving on to the descriptor's other
+/// introduction points if that fails. Each must pass [`pick_intro_point`]. One
+/// on the rendezvous relay is used only when no other is left.
+fn introduce_through_any<T>(
+    directory: &Directory,
+    intro_points: &[IntroPoint],
+    first: IntroPoint,
+    rendezvous: &[u8],
+    mut introduce: impl FnMut(&IntroPoint) -> Result<T, CliExit>,
+) -> Result<(IntroPoint, T), CliExit> {
+    let mut remaining = intro_points.to_vec();
+    let mut intro = first;
+    let mut attempts = 1;
+    loop {
+        let error = match introduce(&intro) {
+            Ok(introduced) => return Ok((intro, introduced)),
+            Err(e) => e,
+        };
+        say(&format!("client: introduction through {}:{} failed ({error})", intro.host, intro.port));
+        remaining.retain(|ip| ip.relay_identity != intro.relay_identity);
+        let elsewhere: Vec<IntroPoint> = remaining.iter().filter(|ip| ip.relay_identity != rendezvous).cloned().collect();
+        let next = pick_intro_point(directory, &elsewhere).or_else(|| pick_intro_point(directory, &remaining));
+        match next {
+            Some((next, _)) if attempts < INTRO_ATTEMPTS => intro = next,
+            _ => return Err(error),
+        }
+        attempts += 1;
+    }
+}
+
 /// A live, end-to-end encrypted tunnel to a hidden service. `send`/
 /// `receive` move plaintext bytes (e.g. raw HTTP) -- the rendezvous circuit
 /// underneath and the [`HsSession`] sealing/opening every message are both
@@ -463,8 +497,8 @@ where
 
 /// Perform the full introduction+rendezvous handshake for a `.allium`
 /// address and return a ready tunnel. Opens two circuits of its own -- one
-/// to a rendezvous point, then a short-lived one to an introduction point --
-/// each through this client's own guard/middle, exactly like any other
+/// to a rendezvous point, then a short-lived one to an introduction point
+/// (another, if that one fails) -- each through this client's own guard/middle, exactly like any other
 /// circuit it builds.
 pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn HiddenServiceConnection>, CliExit> {
     let mut args = args.clone();
@@ -481,10 +515,8 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     // limited) refresh before the descriptor is given up on.
     let directory = cached_relay_directory(&args, "client")?;
     let (intro, _intro_relay) = choose_intro_point(&directory, &descriptor.intro_points, || refresh_relay_directory(&args, "client"))?;
-    let intro_identity: [u8; 32] =
-        intro.relay_identity.as_slice().try_into().map_err(|_| CliExit::error("client: intro point identity is not 32 bytes"))?;
-    let mut intro_trust = entry_trust.clone();
-    intro_trust.insert("intro".to_string(), vec![intro_identity]);
+    // Read again: the line above may have refreshed it.
+    let directory = cached_relay_directory(&args, "client")?;
 
     // The rendezvous circuit is built before the service is told where it is,
     // so that a relay that turns out to be down can still be swapped.
@@ -512,42 +544,56 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
         },
     )?;
 
-    let intro_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let intro_hops = vec![
-        ("guard".to_string(), guard_addr.clone()),
-        ("middle".to_string(), middle_addr.clone()),
-        ("intro".to_string(), (intro.host.clone(), intro.port)),
-    ];
-    let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(args.kem_keys.clone()))
-        .map_err(|e| CliExit::error(format!("client: {e}")))?;
+    let (_, (client_ephemeral, cookie, intro_secret)) = introduce_through_any(
+        &directory,
+        &descriptor.intro_points,
+        intro,
+        &rp_descriptor.identity_public,
+        |intro| {
+            let intro_identity: [u8; 32] =
+                intro.relay_identity.as_slice().try_into().map_err(|_| CliExit::error("client: intro point identity is not 32 bytes"))?;
+            let mut intro_trust = entry_trust.clone();
+            intro_trust.insert("intro".to_string(), vec![intro_identity]);
+            let intro_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let intro_hops = vec![
+                ("guard".to_string(), guard_addr.clone()),
+                ("middle".to_string(), middle_addr.clone()),
+                ("intro".to_string(), (intro.host.clone(), intro.port)),
+            ];
+            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(args.kem_keys.clone()))
+                .map_err(|e| CliExit::error(format!("client: {e}")))?;
 
-    let client_ephemeral_seed: [u8; 32] = osrand::bytes(32).try_into().expect("osrand::bytes(32) is always 32 bytes");
-    let client_ephemeral = StaticSecret::from(client_ephemeral_seed);
+            // New for every attempt: an introduction that got through although
+            // its reply did not must not meet this one at the rendezvous point.
+            let client_ephemeral_seed: [u8; 32] = osrand::bytes(32).try_into().expect("osrand::bytes(32) is always 32 bytes");
+            let client_ephemeral = StaticSecret::from(client_ephemeral_seed);
+            let client_ephemeral_pub = PublicKey::from(&client_ephemeral).to_bytes();
+            let cookie = osrand::bytes(32);
+
+            let rp_request = encode_rendezvous_request(&rp_descriptor.identity_public, &rp_descriptor.host, rp_descriptor.port, &cookie)
+                .map_err(|e| CliExit::error(format!("client: {e}")))?;
+            // `intro_secret` is the same `DH(client_ephemeral, descriptor.encryption_public)`
+            // the service reproduces from the sealed envelope in
+            // `ServiceIdentity::open_introduce` -- the rendezvous handshake is
+            // authenticated against it, since it is a value the rendezvous
+            // point (unlike the intro point or the service) never sees.
+            let (sealed, intro_secret) = seal_introduce_with_secret(&descriptor.encryption_public, &client_ephemeral, &rp_request)
+                .map_err(|e| CliExit::error(format!("client: {e}")))?;
+
+            say(&format!("client: sending INTRODUCE1 via {}:{} (rendezvous at {}:{}) ...", intro.host, intro.port, rp_descriptor.host, rp_descriptor.port));
+            let introduce1 = encode_introduce1(&intro.auth_public, &client_ephemeral_pub, &sealed).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            hs_send_on_builder(&mut intro_builder, (intro.host.clone(), intro.port), &introduce1).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let mut ack_reassembler = HsReassembler::new(64);
+            let ack_message = hs_receive_message_on_builder(&intro_builder, &mut ack_reassembler, timeout).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let (ok, msg) = decode_introduce_ack(&ack_message).map_err(|e| CliExit::error(format!("client: bad INTRODUCE_ACK: {e}")))?;
+            if !ok {
+                return Err(CliExit::error(format!("client: introduction refused: {msg}")));
+            }
+            say(&format!("client: introduction point forwarded the request ({msg})"));
+            Ok((client_ephemeral, cookie, intro_secret))
+        },
+    )?;
     let client_ephemeral_pub = PublicKey::from(&client_ephemeral).to_bytes();
-    let cookie = osrand::bytes(32);
-
-    let rp_request = encode_rendezvous_request(&rp_descriptor.identity_public, &rp_descriptor.host, rp_descriptor.port, &cookie)
-        .map_err(|e| CliExit::error(format!("client: {e}")))?;
-    // `intro_secret` is the same `DH(client_ephemeral, descriptor.encryption_public)`
-    // the service reproduces from the sealed envelope in
-    // `ServiceIdentity::open_introduce` -- the rendezvous handshake is
-    // authenticated against it, since it is a value the rendezvous
-    // point (unlike the intro point or the service) never sees.
-    let (sealed, intro_secret) = seal_introduce_with_secret(&descriptor.encryption_public, &client_ephemeral, &rp_request)
-        .map_err(|e| CliExit::error(format!("client: {e}")))?;
-
-    say(&format!("client: sending INTRODUCE1 via {}:{} (rendezvous at {}:{}) ...", intro.host, intro.port, rp_descriptor.host, rp_descriptor.port));
-    let introduce1 = encode_introduce1(&intro.auth_public, &client_ephemeral_pub, &sealed).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    hs_send_on_builder(&mut intro_builder, (intro.host.clone(), intro.port), &introduce1).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let mut ack_reassembler = HsReassembler::new(64);
-    let ack_message = hs_receive_message_on_builder(&intro_builder, &mut ack_reassembler, timeout).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let (ok, msg) = decode_introduce_ack(&ack_message).map_err(|e| CliExit::error(format!("client: bad INTRODUCE_ACK: {e}")))?;
-    if !ok {
-        return Err(CliExit::error(format!("client: introduction refused: {msg}")));
-    }
-    say(&format!("client: introduction point forwarded the request ({msg})"));
-    drop(intro_builder);
-    drop(intro_sock);
 
     owned.set_keepalive(args.keepalive_interval.unwrap_or(90.0));
 
@@ -1018,5 +1064,63 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(tried, RENDEZVOUS_ATTEMPTS);
+    }
+
+    // -- introduce_through_any --
+
+    /// Three listed introduction relays, their points, and the directory.
+    fn three_intro_points() -> (Vec<RelayDescriptor>, Vec<IntroPoint>, Directory) {
+        let relays: Vec<RelayDescriptor> = (1..=3).map(|n| relay(&format!("{n}.{n}.{n}.{n}"), 9001, &["exit"], false)).collect();
+        let points = relays.iter().map(|r| intro_point_for(r, &r.host, r.port)).collect();
+        let directory = directory_with(&relays.iter().collect::<Vec<_>>());
+        (relays, points, directory)
+    }
+
+    #[test]
+    fn another_introduction_point_is_tried_when_one_fails() {
+        let (_, points, directory) = three_intro_points();
+        let mut tried = Vec::new();
+        let (used, ()) = introduce_through_any(&directory, &points, points[0].clone(), &[0u8; 32], |ip| {
+            tried.push(ip.relay_identity.clone());
+            if tried.len() < 3 {
+                Err(CliExit::error("down"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(tried.len(), 3);
+        assert_eq!(tried.iter().collect::<HashSet<_>>().len(), 3, "a failed point is not tried again");
+        assert_eq!(used.relay_identity, tried[2]);
+    }
+
+    #[test]
+    fn the_rendezvous_relay_is_the_last_introduction_point_tried() {
+        let (relays, points, directory) = three_intro_points();
+        let rendezvous = relays[1].identity_public.clone();
+        for _ in 0..50 {
+            let mut tried = Vec::new();
+            let result = introduce_through_any(&directory, &points, points[0].clone(), &rendezvous, |ip| {
+                tried.push(ip.relay_identity.clone());
+                Err::<(), _>(CliExit::error("down"))
+            });
+            assert!(result.is_err());
+            assert_eq!(tried, [relays[0].identity_public.clone(), relays[2].identity_public.clone(), rendezvous.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_retry_never_uses_a_point_the_directory_does_not_vouch_for() {
+        let listed = relay("1.1.1.1", 9001, &["exit"], false);
+        let attacker = relay("6.6.6.6", 9001, &["exit"], false);
+        let directory = directory_with(&[&listed]);
+        let points = vec![intro_point_for(&listed, "1.1.1.1", 9001), intro_point_for(&attacker, "6.6.6.6", 9001)];
+        let mut attempts = 0;
+        let result = introduce_through_any(&directory, &points, points[0].clone(), &[0u8; 32], |_| {
+            attempts += 1;
+            Err::<(), _>(CliExit::error("down"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 }
