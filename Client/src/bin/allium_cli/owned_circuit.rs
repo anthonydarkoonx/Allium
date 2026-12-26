@@ -32,6 +32,9 @@ impl OwnedCircuit {
         sock: UdpSocket,
         build: impl FnOnce(Arc<UdpSocket>) -> Result<CircuitBuilder<'static>, E>,
     ) -> Result<Self, E> {
+        // Cells can arrive many at a time, and on a hidden-service circuit a lost
+        // one is never resent: the OS default buffer overflows.
+        crate::helpers::set_large_rcvbuf(&sock);
         let sock = Arc::new(sock);
         let builder = build(Arc::clone(&sock))?;
         Ok(OwnedCircuit { builder: Mutex::new(builder), sock })
@@ -76,6 +79,26 @@ mod tests {
         });
         handle.join().unwrap();
         assert_eq!(owned.lock().hop_count(), 0);
+    }
+
+    fn rcvbuf(fd: RawFd) -> libc::c_int {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is an open socket, and `value` and `len` describe a
+        // buffer of the size `SO_RCVBUF` writes.
+        let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &mut value as *mut libc::c_int as *mut libc::c_void, &mut len) };
+        assert_eq!(rc, 0);
+        value
+    }
+
+    #[test]
+    fn the_socket_gets_a_larger_receive_buffer_than_the_default() {
+        let default = rcvbuf(UdpSocket::bind("127.0.0.1:0").unwrap().as_raw_fd());
+        let owned = OwnedCircuit::new(UdpSocket::bind("127.0.0.1:0").unwrap(), |s| {
+            allium::circuit::CircuitBuilder::new(s, None, Duration::from_millis(50), None, true, false, 0, 0.0, None)
+        })
+        .unwrap();
+        assert!(rcvbuf(owned.raw_fd()) > default);
     }
 
     #[test]

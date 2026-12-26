@@ -31,7 +31,7 @@ use allium::nat::{request_punch, NatError};
 
 use crate::args::Args;
 use crate::cli_error::CliExit;
-use crate::helpers::{authority_addresses, parse_addr, primary_authority, say, split_trust_keys};
+use crate::helpers::{authority_addresses, parse_addr, primary_authority, say, set_large_rcvbuf, split_trust_keys};
 
 /// How long one directory round trip (add_hop + send + receive) waits,
 /// independent of any circuit's own `--timeout`: a directory exchange is a
@@ -114,9 +114,8 @@ pub fn dir_round_trip(
     let authority_addr: Addr = parse_addr(authority_addr_text)?;
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     // Room for a large directory reply to queue while cells are being
-    // decrypted one by one. Best-effort: some platforms refuse a large
-    // SO_RCVBUF, and that's fine.
-    let _ = set_rcvbuf(&sock, 1 << 22);
+    // decrypted one by one.
+    set_large_rcvbuf(&sock);
 
     let trust_first_use = trusted_authority_keys.is_none();
     if trust_first_use {
@@ -176,17 +175,6 @@ fn receive_reassembled(builder: &CircuitBuilder<'_>) -> Result<Vec<u8>, DirClien
             Err(e) => return Err(e.into()),
         }
     }
-}
-
-fn set_rcvbuf(sock: &UdpSocket, _bytes: i32) -> std::io::Result<()> {
-    // `std::net::UdpSocket` has no portable SO_RCVBUF setter; the Python
-    // original's `setsockopt(SO_RCVBUF, 1 << 22)` is a best-effort
-    // performance hint (its own failure is already swallowed with `except
-    // OSError: pass`), so this is a documented no-op rather than reaching
-    // for a raw-fd/libc dependency for a hint the OS is free to ignore
-    // anyway.
-    let _ = sock;
-    Ok(())
 }
 
 /// Decoded `--trust-authority` hex keys, or `None` if unset -- mirrors
@@ -1258,6 +1246,7 @@ pub fn dir_round_trip_over_circuit(
     }
 
     let sock = UdpSocket::bind("0.0.0.0:0")?;
+    set_large_rcvbuf(&sock);
     let hops = vec![("guard".to_string(), guard_addr), ("middle".to_string(), middle_addr), ("authority".to_string(), authority_addr.clone())];
     let builder = build_generic_circuit(&sock, &hops, Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT), 1, Some(trusted), label, None)?;
     let mut builder = builder;
