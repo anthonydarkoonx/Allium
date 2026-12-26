@@ -262,10 +262,6 @@ pub fn fetch_hs_descriptor(args: &mut Args, address_text: &str) -> Result<Hidden
     Ok(descriptor)
 }
 
-/// Pick a live exit-capable relay to act as rendezvous point. Any exit can
-/// serve this role. Excludes the relays already used for this connection's
-/// other circuits where possible, falling back to the full set if that
-/// leaves nothing to choose from.
 /// Choose one of a descriptor's introduction points, trusting only what this
 /// client's own verified directory vouches for.
 ///
@@ -312,22 +308,70 @@ fn pick_intro_point(directory: &Directory, intro_points: &[IntroPoint]) -> Optio
     Some(eligible.swap_remove(idx))
 }
 
-fn pick_rendezvous_relay(args: &mut Args, exclude_identities: &HashSet<Vec<u8>>) -> Result<RelayDescriptor, CliExit> {
+/// Pick a live exit-capable relay to act as rendezvous point. Any exit can
+/// serve this role. A relay in `failed` is never returned. Those in `avoid`
+/// (used for this connection's other circuits) are excluded where possible,
+/// and used if that leaves nothing else to choose from.
+fn pick_rendezvous_relay(
+    args: &mut Args,
+    avoid: &HashSet<Vec<u8>>,
+    failed: &HashSet<Vec<u8>>,
+) -> Result<RelayDescriptor, CliExit> {
     // Was `fetch_relay_directory`, a fresh authority round trip from the
     // client's real IP on every hidden-service connection.
     // Use the shared, periodically-refreshed cache instead (see its doc
     // comment in `dirclient.rs`).
     let directory = cached_relay_directory(args, "client")?;
     let reachable: Vec<RelayDescriptor> = directory.by_role(ROLE_EXIT).into_iter().filter(|d| !d.behind_nat()).collect();
-    let mut candidates: Vec<RelayDescriptor> = reachable.iter().filter(|d| !exclude_identities.contains(&d.identity_public)).cloned().collect();
+    choose_rendezvous_relay(reachable, avoid, failed)
+        .ok_or_else(|| CliExit::error("client: no live exit-capable relay available to act as a rendezvous point"))
+}
+
+fn choose_rendezvous_relay(
+    mut reachable: Vec<RelayDescriptor>,
+    avoid: &HashSet<Vec<u8>>,
+    failed: &HashSet<Vec<u8>>,
+) -> Option<RelayDescriptor> {
+    reachable.retain(|d| !failed.contains(&d.identity_public));
+    let mut candidates: Vec<RelayDescriptor> = reachable.iter().filter(|d| !avoid.contains(&d.identity_public)).cloned().collect();
     if candidates.is_empty() {
         candidates = reachable;
     }
     if candidates.is_empty() {
-        return Err(CliExit::error("client: no live exit-capable relay available to act as a rendezvous point"));
+        return None;
     }
     let idx = secure_index(candidates.len());
-    Ok(candidates.swap_remove(idx))
+    Some(candidates.swap_remove(idx))
+}
+
+/// Relays to try as rendezvous point before giving a connection up. A relay
+/// that has just gone down stays listed in the directory for a while.
+const RENDEZVOUS_ATTEMPTS: usize = 3;
+
+/// Build a circuit to a rendezvous point, moving on to another relay if that
+/// fails. `pick` is given the relays that have failed so far.
+fn build_to_rendezvous<T>(
+    mut pick: impl FnMut(&HashSet<Vec<u8>>) -> Result<RelayDescriptor, CliExit>,
+    mut build: impl FnMut(&RelayDescriptor) -> Result<T, CliExit>,
+) -> Result<(RelayDescriptor, T), CliExit> {
+    let mut failed = HashSet::new();
+    let mut last_error = None;
+    for _ in 0..RENDEZVOUS_ATTEMPTS {
+        let relay = match pick(&failed) {
+            Ok(relay) => relay,
+            // Out of relays: the reason the last one failed says more.
+            Err(e) => return Err(last_error.unwrap_or(e)),
+        };
+        match build(&relay) {
+            Ok(built) => return Ok((relay, built)),
+            Err(e) => {
+                say(&format!("client: could not use {}:{} as rendezvous point ({e})", relay.host, relay.port));
+                failed.insert(relay.identity_public.clone());
+                last_error = Some(e);
+            }
+        }
+    }
+    Err(last_error.expect("RENDEZVOUS_ATTEMPTS is at least one"))
 }
 
 /// A live, end-to-end encrypted tunnel to a hidden service. `send`/
@@ -418,8 +462,8 @@ where
 }
 
 /// Perform the full introduction+rendezvous handshake for a `.allium`
-/// address and return a ready tunnel. Opens two short-lived circuits of
-/// its own -- one to an introduction point, one to a rendezvous point --
+/// address and return a ready tunnel. Opens two circuits of its own -- one
+/// to a rendezvous point, then a short-lived one to an introduction point --
 /// each through this client's own guard/middle, exactly like any other
 /// circuit it builds.
 pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn HiddenServiceConnection>, CliExit> {
@@ -442,6 +486,32 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     let mut intro_trust = entry_trust.clone();
     intro_trust.insert("intro".to_string(), vec![intro_identity]);
 
+    // The rendezvous circuit is built before the service is told where it is,
+    // so that a relay that turns out to be down can still be swapped.
+    let avoid = HashSet::from([intro.relay_identity.clone()]);
+    let mut pick_args = args.clone();
+    let (rp_descriptor, owned) = build_to_rendezvous(
+        |failed| pick_rendezvous_relay(&mut pick_args, &avoid, failed),
+        |rp| {
+            let mut rp_trust = entry_trust.clone();
+            let rp_identity: [u8; 32] =
+                rp.identity_public.as_slice().try_into().map_err(|_| CliExit::error("client: rendezvous identity is not 32 bytes"))?;
+            rp_trust.insert("rendezvous".to_string(), vec![rp_identity]);
+            let mut kem_keys = args.kem_keys.clone();
+            if let Some(pq) = rp.pq_kem_public() {
+                kem_keys.insert("rendezvous".to_string(), pq.to_vec());
+            }
+            let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let hops = vec![
+                ("guard".to_string(), guard_addr.clone()),
+                ("middle".to_string(), middle_addr.clone()),
+                ("rendezvous".to_string(), (rp.host.clone(), rp.port)),
+            ];
+            build_generic_circuit_owned(sock, hops, timeout_dur, retries, Some(rp_trust), "client-rendezvous".to_string(), Some(kem_keys))
+                .map_err(|e| CliExit::error(format!("client: {e}")))
+        },
+    )?;
+
     let intro_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| CliExit::error(format!("client: {e}")))?;
     let intro_hops = vec![
         ("guard".to_string(), guard_addr.clone()),
@@ -456,7 +526,6 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     let client_ephemeral_pub = PublicKey::from(&client_ephemeral).to_bytes();
     let cookie = osrand::bytes(32);
 
-    let rp_descriptor = pick_rendezvous_relay(&mut args, &HashSet::from([intro.relay_identity.clone()]))?;
     let rp_request = encode_rendezvous_request(&rp_descriptor.identity_public, &rp_descriptor.host, rp_descriptor.port, &cookie)
         .map_err(|e| CliExit::error(format!("client: {e}")))?;
     // `intro_secret` is the same `DH(client_ephemeral, descriptor.encryption_public)`
@@ -480,22 +549,6 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     drop(intro_builder);
     drop(intro_sock);
 
-    let mut rp_trust = entry_trust;
-    let rp_identity: [u8; 32] =
-        rp_descriptor.identity_public.as_slice().try_into().map_err(|_| CliExit::error("client: rendezvous identity is not 32 bytes"))?;
-    rp_trust.insert("rendezvous".to_string(), vec![rp_identity]);
-    let mut kem_keys = args.kem_keys.clone();
-    if let Some(pq) = rp_descriptor.pq_kem_public() {
-        kem_keys.insert("rendezvous".to_string(), pq.to_vec());
-    }
-    let rendezvous_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let rendezvous_hops = vec![
-        ("guard".to_string(), guard_addr),
-        ("middle".to_string(), middle_addr),
-        ("rendezvous".to_string(), (rp_descriptor.host.clone(), rp_descriptor.port)),
-    ];
-    let owned = build_generic_circuit_owned(rendezvous_sock, rendezvous_hops, timeout_dur, retries, Some(rp_trust), "client-rendezvous".to_string(), Some(kem_keys))
-        .map_err(|e| CliExit::error(format!("client: {e}")))?;
     owned.set_keepalive(args.keepalive_interval.unwrap_or(90.0));
 
     let mut reassembler = HsReassembler::new(64);
@@ -912,5 +965,58 @@ mod tests {
         assert!(interpret_fetch_reply(&reply(Some(&outer)), &other, period, T).is_err(), "a descriptor for another address");
         assert!(interpret_fetch_reply(b"not a reply", &identity(), period, T).is_err());
         assert!(interpret_fetch_reply(&[], &identity(), period, T).is_err());
+    }
+
+    fn exits(n: u8) -> Vec<RelayDescriptor> {
+        (1..=n).map(|i| relay(&format!("{i}.{i}.0.1"), 9001, &["exit"], false)).collect()
+    }
+
+    #[test]
+    fn a_failed_rendezvous_point_is_never_picked_again() {
+        let relays = exits(3);
+        let ids: Vec<Vec<u8>> = relays.iter().map(|d| d.identity_public.clone()).collect();
+        let avoid = HashSet::from([ids[0].clone()]);
+        let failed = HashSet::from([ids[1].clone()]);
+        assert_eq!(choose_rendezvous_relay(relays.clone(), &avoid, &failed).unwrap().identity_public, ids[2]);
+        // With nothing else left an avoided relay is used, but never a failed one.
+        let failed = HashSet::from([ids[1].clone(), ids[2].clone()]);
+        assert_eq!(choose_rendezvous_relay(relays.clone(), &avoid, &failed).unwrap().identity_public, ids[0]);
+        let failed: HashSet<Vec<u8>> = ids.iter().cloned().collect();
+        assert!(choose_rendezvous_relay(relays, &avoid, &failed).is_none());
+    }
+
+    #[test]
+    fn another_rendezvous_point_is_tried_when_one_is_down() {
+        let relays = exits(3);
+        let down = relays[0].identity_public.clone();
+        let mut tried = 0;
+        let (used, ()) = build_to_rendezvous(
+            |failed| Ok(relays.iter().find(|d| !failed.contains(&d.identity_public)).unwrap().clone()),
+            |rp| {
+                tried += 1;
+                if rp.identity_public == down {
+                    Err(CliExit::error("timed out"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((tried, used.identity_public), (2, relays[1].identity_public.clone()));
+    }
+
+    #[test]
+    fn rendezvous_attempts_are_limited() {
+        let relays = exits(5);
+        let mut tried = 0;
+        let result = build_to_rendezvous(
+            |failed| Ok(relays.iter().find(|d| !failed.contains(&d.identity_public)).unwrap().clone()),
+            |_| -> Result<(), CliExit> {
+                tried += 1;
+                Err(CliExit::error("timed out"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(tried, RENDEZVOUS_ATTEMPTS);
     }
 }
