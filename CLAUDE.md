@@ -2,6 +2,10 @@
 
 Allium is an onion-routing network over UDP, in Rust. The repository is **public**: keep personal details, keys and local machine setup out of commits, release notes and docs.
 
+## Who uses it
+
+This is the owner's own project. Nobody else runs it, and the only deployment is their test VMs. There is no live network to upgrade or keep compatible with.
+
 ## Releases
 
 **Every major change gets a new release.** A change is major if it alters behaviour, security, the wire protocol or a dependency. Changes to documentation alone don't get one.
