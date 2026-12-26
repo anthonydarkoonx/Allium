@@ -176,6 +176,11 @@ impl Reassembler {
         self.chunks.values().map(Vec::len).sum()
     }
 
+    /// How many fragments are buffered out of order, empty ones included.
+    pub fn pending_fragments(&self) -> usize {
+        self.chunks.len()
+    }
+
     #[cfg(test)]
     fn next_offset(&self) -> u32 {
         self.next

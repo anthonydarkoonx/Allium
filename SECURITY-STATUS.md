@@ -42,7 +42,7 @@ These are known and not fixed in this release.
 
 **Relays**
 - **Exit relays cannot use more than one worker** (`ALLIUM_RELAY_WORKERS` above 1). Introduction and rendezvous state is per worker, and a hidden service and its visitors reach an exit through circuits the kernel hashes to different workers, so hidden services that pick such an exit fail. Making it work needs that state shared across workers, plus forwarding between them. The relay warns at start-up. Guards and middles are fine with more than one worker (see below). The default is 1.
-- **The shared reassembly budgets can be pinned.** About 64 circuits can stop all hidden-service traffic through a relay (R5), and one circuit can use up an exit's whole out-of-order stream budget (R6).
+- **The reassembly budgets can still be pressed by many circuits.** 32 circuits can fill an exit's out-of-order stream budget, and an attacker spreading the hidden-service budget over thousands of small circuits can get a larger message dropped (what is left of R5 and R6).
 - A relay on one worker uses one core, so a busy relay becomes CPU-bound sooner. Whether extra workers raise throughput has not been measured.
 
 **Post-quantum handshake**
@@ -88,6 +88,8 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **One circuit, or a few dozen, can no longer shut others out of a relay's reassembly budgets (R5, R6).** When the hidden-service budget is full the relay drops the circuit holding the most, and one circuit may hold 2 MiB of an exit's out-of-order stream data. Both were reproduced by tests that fail on the earlier code.
+- **Empty and tiny out-of-order fragments now count against an exit's stream budgets** (128 bytes each on top of their data). They counted for their data only, so about 16 million could be held. Reproduced by a test; the memory itself was not measured.
 - **Relays publish their ML-KEM key,** so circuits built from the directory now use the hybrid X25519 + ML-KEM-768 handshake. Until this change no relay published one and every such hop was classical. The key is new at every start and shared by a relay's workers; after a restart, a client with an older copy of the directory cannot use that relay until it fetches a new one. Checked by the end-to-end script (`--require-pq` download).
 - **The client uses an introduction point's post-quantum key** when its directory lists one.
 - **`--require-pq` covers hidden services,** on the client and the service (which did not have the option). Descriptor lookups and publishes use the guard's and middle's keys. The service's hop to the rendezvous point was classical before this change, including in v12.00; since v12.01 it uses the relay's key.

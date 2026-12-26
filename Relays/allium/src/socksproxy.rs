@@ -542,6 +542,13 @@ const MAX_PENDING_STREAM_REASSEMBLERS: usize = 4096;
 const MAX_STREAM_REASSEMBLERS_PER_CIRCUIT: usize = 128;
 /// Most bytes one stream's reassembler may hold *out of order*.
 const MAX_STREAM_REASSEMBLER_BYTES: usize = 1024 * 1024;
+/// What each fragment buffered out of order is charged on top of its data: the
+/// map entry and allocation holding it cost memory even when it is empty.
+const BUFFERED_FRAGMENT_COST: usize = 128;
+/// Most out-of-order bytes one circuit may hold across all its streams, so that
+/// no single circuit can use up the budget below. An honest client has at most
+/// its congestion window in flight, about half this at most.
+const MAX_CIRCUIT_REASSEMBLY_BYTES: usize = 2 * 1024 * 1024;
 /// Most out-of-order bytes held across every stream reassembler.
 const MAX_STREAM_REASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 /// A reassembler untouched this long may be purged when the table is full.
@@ -565,6 +572,8 @@ struct StreamReassemblerEntry {
 struct StreamReassemblers {
     map: HashMap<(CircuitKeyTuple, u32), StreamReassemblerEntry>,
     per_circuit: HashMap<CircuitKeyTuple, usize>,
+    /// Out-of-order bytes per circuit: the sum of its entries' `buffered`.
+    circuit_bytes: HashMap<CircuitKeyTuple, usize>,
     buffered_total: usize,
 }
 
@@ -594,20 +603,25 @@ impl StreamReassemblers {
             *self.per_circuit.entry(key.clone()).or_insert(0) += 1;
         }
         let total = self.buffered_total;
+        let circuit = self.circuit_bytes.get(key).copied().unwrap_or(0);
         let entry = self.map.get_mut(&entry_key).expect("entry just ensured");
         // An in-order fragment is consumed at once, so only fragments that
         // would be *buffered* count against the byte bounds.
         let would_buffer = fragment.offset != entry.reassembler.expected_offset();
+        let cost = fragment.data.len() + BUFFERED_FRAGMENT_COST;
         if would_buffer
-            && (entry.buffered + fragment.data.len() > MAX_STREAM_REASSEMBLER_BYTES
-                || total + fragment.data.len() > MAX_STREAM_REASSEMBLY_BYTES)
+            && (entry.buffered + cost > MAX_STREAM_REASSEMBLER_BYTES
+                || circuit + cost > MAX_CIRCUIT_REASSEMBLY_BYTES
+                || total + cost > MAX_STREAM_REASSEMBLY_BYTES)
         {
             return Vec::new();
         }
         entry.last_used = Instant::now();
         let out = entry.reassembler.push(fragment).unwrap_or_default();
-        let now_buffered = entry.reassembler.pending_bytes();
+        let now_buffered = entry.reassembler.pending_bytes() + entry.reassembler.pending_fragments() * BUFFERED_FRAGMENT_COST;
         self.buffered_total = self.buffered_total - entry.buffered + now_buffered;
+        let held = self.circuit_bytes.entry(key.clone()).or_insert(0);
+        *held = *held - entry.buffered + now_buffered;
         entry.buffered = now_buffered;
         let finished = entry.reassembler.finished();
         if finished {
@@ -619,11 +633,15 @@ impl StreamReassemblers {
             // stream 129 on, even though every earlier stream on that
             // circuit has long since finished.
             self.buffered_total -= now_buffered;
+            if let Some(held) = self.circuit_bytes.get_mut(key) {
+                *held -= now_buffered;
+            }
             self.map.remove(&entry_key);
             if let Some(n) = self.per_circuit.get_mut(key) {
                 *n -= 1;
                 if *n == 0 {
                     self.per_circuit.remove(key);
+                    self.circuit_bytes.remove(key);
                 }
             }
         }
@@ -633,6 +651,7 @@ impl StreamReassemblers {
     /// Drop everything a forgotten circuit was holding.
     fn forget_circuit(&mut self, key: &CircuitKeyTuple) {
         self.per_circuit.remove(key);
+        self.circuit_bytes.remove(key);
         let mut freed = 0;
         self.map.retain(|(k, _), e| {
             if k == key {
@@ -649,21 +668,25 @@ impl StreamReassemblers {
     fn purge_stale(&mut self) {
         let now = Instant::now();
         let mut freed = 0;
-        let mut dropped: Vec<CircuitKeyTuple> = Vec::new();
+        let mut dropped: Vec<(CircuitKeyTuple, usize)> = Vec::new();
         self.map.retain(|(k, _), e| {
             let stale = e.reassembler.finished() || now.duration_since(e.last_used) > STREAM_REASSEMBLER_IDLE;
             if stale {
                 freed += e.buffered;
-                dropped.push(k.clone());
+                dropped.push((k.clone(), e.buffered));
             }
             !stale
         });
         self.buffered_total -= freed;
-        for k in dropped {
+        for (k, bytes) in dropped {
+            if let Some(held) = self.circuit_bytes.get_mut(&k) {
+                *held -= bytes;
+            }
             if let Some(n) = self.per_circuit.get_mut(&k) {
                 *n -= 1;
                 if *n == 0 {
                     self.per_circuit.remove(&k);
+                    self.circuit_bytes.remove(&k);
                 }
             }
         }
@@ -752,9 +775,9 @@ impl HsRelayState {
     /// Feed one stream-0 fragment for `key`'s reassembler under the size
     /// bounds. A circuit that has not joined a rendezvous may hold only a
     /// control message's worth; the whole relay is held to
-    /// `MAX_HS_REASSEMBLY_BYTES`; at the entry cap the biggest holder is
-    /// evicted (most likely the one abusing the table), not an arbitrary
-    /// entry that may be a legitimate peer's.
+    /// `MAX_HS_REASSEMBLY_BYTES`. At either the entry cap or the byte cap the
+    /// biggest holder is evicted (most likely the one abusing the table), not
+    /// an arbitrary entry that may be a legitimate peer's.
     fn hs_push(&mut self, key: &CircuitKeyTuple, payload: &[u8]) -> Option<Vec<u8>> {
         if !self.reassemblers.contains_key(key) && self.reassemblers.len() >= MAX_PENDING_HS_REASSEMBLERS {
             let biggest = self.reassemblers.iter().max_by_key(|(_, r)| r.buffered_bytes()).map(|(k, _)| k.clone());
@@ -762,8 +785,14 @@ impl HsRelayState {
                 self.hs_drop_reassembler(&k);
             }
         }
-        if self.reassembly_bytes + payload.len() > MAX_HS_REASSEMBLY_BYTES {
-            return None;
+        // Full: the biggest holder makes room. Otherwise circuits sitting on
+        // large unfinished messages would shut out everyone else's.
+        while self.reassembly_bytes + payload.len() > MAX_HS_REASSEMBLY_BYTES {
+            let biggest = self.reassemblers.iter().max_by_key(|(_, r)| r.buffered_bytes()).map(|(k, _)| k.clone())?;
+            self.hs_drop_reassembler(&biggest);
+            if biggest == *key {
+                return None;
+            }
         }
         let limit = if self.partner.contains_key(key) {
             crate::hswire::MAX_REASSEMBLED_LEN
@@ -3601,7 +3630,7 @@ mod tests {
         let k = ck(1);
         // out of order first: buffered, nothing delivered yet
         assert!(t.push(&k, &Fragment::new(9, 5, true, b"world".to_vec())).is_empty());
-        assert_eq!(t.buffered_total, 5);
+        assert_eq!(t.buffered_total, 5 + 128); // the data, and the charge for holding one fragment
         // the gap fills: both chunks come out in order
         assert_eq!(t.push(&k, &Fragment::new(9, 0, false, b"hello".to_vec())), b"helloworld".to_vec());
         assert_eq!(t.buffered_total, 0);
@@ -3636,7 +3665,7 @@ mod tests {
             t.push(&k, &Fragment::new(id, 1, false, vec![0u8; 1000]));
         }
         assert_eq!(t.per_circuit.get(&k).copied(), Some(MAX_STREAM_REASSEMBLERS_PER_CIRCUIT));
-        assert!(t.buffered_total <= MAX_STREAM_REASSEMBLERS_PER_CIRCUIT * 1000);
+        assert!(t.buffered_total <= MAX_STREAM_REASSEMBLERS_PER_CIRCUIT * (1000 + 128));
         // a different circuit is unaffected by the first one's flood
         assert!(!t.push(&ck(2), &Fragment::new(1, 0, false, b"ok".to_vec())).is_empty());
     }
@@ -3687,11 +3716,11 @@ mod tests {
             t.push(&k, &Fragment::new(id, 1, false, vec![0u8; 100]));
         }
         t.push(&ck(8), &Fragment::new(1, 1, false, vec![0u8; 100]));
-        assert_eq!(t.buffered_total, 2100);
+        assert_eq!(t.buffered_total, 21 * (100 + 128));
         t.forget_circuit(&k);
         assert_eq!(t.map.len(), 1);
         assert!(t.per_circuit.get(&k).is_none());
-        assert_eq!(t.buffered_total, 100);
+        assert_eq!(t.buffered_total, 100 + 128);
     }
 
     #[test]
@@ -3800,6 +3829,64 @@ mod tests {
         assert!(s.reassemblers.contains_key(&ck(1)));
         let sum: usize = s.reassemblers.values().map(|r| r.buffered_bytes()).sum();
         assert_eq!(s.reassembly_bytes, sum);
+    }
+
+    #[test]
+    fn test_hs_pinned_budget_does_not_shut_out_a_small_message() {
+        let mut s = HsRelayState::default();
+        // joined circuits, each sitting on a large unfinished message, until the budget is used up
+        for c in 0..70u32 {
+            s.partner.insert(ck(c), ck(c));
+            let mut off = 0u32;
+            while off + 1000 <= crate::hswire::MAX_REASSEMBLED_LEN as u32 {
+                s.hs_push(&ck(c), &hs_frag(off, false, 1000));
+                off += 1000;
+            }
+        }
+        assert!(s.reassembly_bytes <= 64 * 1024 * 1024, "held {}", s.reassembly_bytes);
+        assert!(s.reassembly_bytes > 63 * 1024 * 1024, "the budget should be all but full, held {}", s.reassembly_bytes);
+        // somebody else's introduction or registration still gets through
+        let done = s.hs_push(&ck(5000), &hs_frag(0, true, 4000));
+        assert_eq!(done.map(|m| m.len()), Some(4000));
+        let sum: usize = s.reassemblers.values().map(|r| r.buffered_bytes()).sum();
+        assert_eq!(s.reassembly_bytes, sum);
+    }
+
+    #[test]
+    fn test_one_circuit_cannot_use_up_the_stream_budget() {
+        let mut t = StreamReassemblers::default();
+        let (greedy, other) = (ck(1), ck(2));
+        // a hole at offset 0 keeps everything out of order, on as many streams as one circuit may open
+        for stream in 1..=128u32 {
+            for i in 0..70u32 {
+                t.push(&greedy, &Fragment::new(stream, 1 + i * 16_000, false, vec![1u8; 16_000]));
+            }
+        }
+        let held: usize = t.map.iter().filter(|((k, _), _)| *k == greedy).map(|(_, e)| e.buffered).sum();
+        assert!(held <= 2 * 1024 * 1024, "one circuit holds {held}");
+        // another circuit can still have data arrive out of order
+        t.push(&other, &Fragment::new(1, 500_000, false, vec![2u8; 16_000]));
+        assert_eq!(t.map[&(other.clone(), 1)].reassembler.pending_bytes(), 16_000);
+        // and everything is released with the circuits
+        t.forget_circuit(&greedy);
+        t.forget_circuit(&other);
+        assert_eq!(t.buffered_total, 0);
+    }
+
+    #[test]
+    fn test_empty_out_of_order_fragments_count_against_the_budget() {
+        let mut t = StreamReassemblers::default();
+        let k = ck(1);
+        // empty pieces at distinct offsets past a hole: no data, but each one is stored
+        for stream in 1..=8u32 {
+            for i in 0..4096u32 {
+                t.push(&k, &Fragment::new(stream, 1 + i, false, Vec::new()));
+            }
+        }
+        assert!(t.buffered_total >= 32 * 1000, "stored pieces are charged, total {}", t.buffered_total);
+        assert!(t.buffered_total <= 2 * 1024 * 1024, "one circuit is charged {}", t.buffered_total);
+        t.forget_circuit(&k);
+        assert_eq!(t.buffered_total, 0);
     }
 
     #[test]
