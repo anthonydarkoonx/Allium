@@ -13,6 +13,8 @@
 #      than MIN_MBPS MB/s                                       (throughput)
 #   4. a second download on the SAME circuit is not much slower than the first
 #      (a per-cell cost that grows with a circuit's age shows up here)
+#   5. a download and an upload through the hidden service, each many cells long, arrive unchanged
+#      (the service's circuits are longer than the others, so a cell holds less on them)
 #
 # Relays republish every 600 s (default 1200 s), not every 20 s: a client fetches the signed vote and then
 # the descriptors and keeps only descriptors the vote lists, so a relay that republishes between the two
@@ -25,6 +27,7 @@
 # Environment (all optional):
 #   BASE_PORT   first of ~20 UDP/TCP ports to use      (default 19000)
 #   BIG_MB      size of the download test file, in MB  (default 64)
+#   HS_KB       size of the hidden-service transfers, in KB (default 200; a hidden service is slow)
 #   MIN_MBPS    throughput floor, MB/s                 (default 5; loopback gives ~30)
 #   KEEP_DIR=1  keep the work directory (logs) when done
 # Exit status: 0 if every check passed, 1 if any failed, 2 if it could not run.
@@ -36,6 +39,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_PORT="${BASE_PORT:-19000}"
 BIG_MB="${BIG_MB:-64}"
 MIN_MBPS="${MIN_MBPS:-5}"
+HS_KB="${HS_KB:-200}"
 
 AUTH_BIN="${AUTH_BIN:-$ROOT/Authority/target/release/allium-authority-cli}"
 RELAY_BIN="${RELAY_BIN:-$ROOT/Relays/target/release/allium-relay-cli}"
@@ -112,6 +116,7 @@ wait_for() {  # wait_for FILE PATTERN SECONDS
 AUTH_PORT=$BASE_PORT
 WEB_PORT=$((BASE_PORT + 1))
 SOCKS_PORT=$((BASE_PORT + 2))
+HS_SOCKS_PORT=$((BASE_PORT + 3))
 G_PORT=$((BASE_PORT + 10))
 M_PORT=$((BASE_PORT + 11))   # three middles: +11 +12 +13
 X_PORT=$((BASE_PORT + 14))   # three exits:   +14 +15 +16
@@ -153,8 +158,22 @@ done
 mkdir -p "$W/www"
 echo "<h1>hello from the hidden service</h1>" > "$W/www/index.html"
 head -c $((BIG_MB * 1000 * 1000)) /dev/urandom > "$W/www/big.bin"
-start www python3 -m http.server "$WEB_PORT" --bind 127.0.0.1 --directory "$W/www"
-wait_for "$W/www.log" "Serving HTTP" 10 || sleep 1
+head -c $((HS_KB * 1000)) /dev/urandom > "$W/www/medium.bin"
+# http.server, plus a POST that answers with the SHA-256 of what arrived (for the upload check).
+cat > "$W/web.py" <<'PY'
+import functools, hashlib, http.server, sys
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        reply = hashlib.sha256(body).hexdigest().encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), functools.partial(Handler, directory=sys.argv[2])).serve_forever()
+PY
+start www python3 "$W/web.py" "$WEB_PORT" "$W/www"
+sleep 1
 
 GUARD="$G_IP:$G_PORT"; MIDDLE="${M_IPS[0]}:$M_PORT"
 common=(--authority "$AUTH" --allow-unpinned-authority --guard "$GUARD" --middle "$MIDDLE")
@@ -215,6 +234,30 @@ if python3 -c "import sys; a,b=${speeds[0]},${speeds[1]}; sys.exit(0 if a > 0 an
     pass "same circuit stays fast: run 2 (${speeds[1]} MB/s) is within half of run 1 (${speeds[0]} MB/s)"
 else
     fail "same circuit slows down: run 1 ${speeds[0]} MB/s, run 2 ${speeds[1]} MB/s"
+fi
+
+# ---- 5: hidden-service transfers longer than one cell ----------------------
+if [ -n "${ADDR:-}" ]; then
+    sum() { sha256sum "$1" | cut -d' ' -f1; }
+    # its own SOCKS client: looking up a .allium address needs --authority, which the one above has not
+    start hssocks "$CLIENT_BIN" client "${common[@]}" --exit "${X_IPS[0]}:$X_PORT" --socks-port "$HS_SOCKS_PORT" --timeout 8
+    wait_for "$W/hssocks.log" "SOCKS5 proxy listening" 60 || sleep 5
+    hs_curl() { curl -s --max-time 120 --socks5-hostname "127.0.0.1:$HS_SOCKS_PORT" "$@"; }
+    hs_curl -o "$W/got.bin" "http://$ADDR/medium.bin"
+    got=$(stat -c %s "$W/got.bin" 2>/dev/null || echo 0)
+    if [ "$got" = $((HS_KB * 1000)) ] && [ "$(sum "$W/got.bin")" = "$(sum "$W/www/medium.bin")" ]; then
+        pass "hidden service: $HS_KB KB download arrived unchanged"
+    else
+        fail "hidden service: download gave $got of $((HS_KB * 1000)) bytes, or different ones"
+    fi
+    reply="$(hs_curl -H 'Expect:' --data-binary "@$W/www/medium.bin" "http://$ADDR/upload")"
+    if [ "$reply" = "$(sum "$W/www/medium.bin")" ]; then
+        pass "hidden service: $HS_KB KB upload arrived unchanged"
+    else
+        fail "hidden service: upload did not arrive intact (reply: ${reply:-none})"
+    fi
+else
+    fail "hidden service: no address, so the large transfers were not tried"
 fi
 
 echo

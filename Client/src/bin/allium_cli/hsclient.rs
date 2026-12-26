@@ -29,7 +29,7 @@ use allium::hiddenservice::{
 };
 use allium::hswire::{
     decode_introduce_ack, decode_rendezvous_data, decode_rendezvous_joined, encode_introduce1, encode_rendezvous_data,
-    encode_rendezvous_join, encode_rendezvous_request, fragment_message, HsReassembler,
+    encode_rendezvous_join, encode_rendezvous_request, fragment_message, fragment_mtu, HsReassembler,
 };
 use allium::osrand;
 use allium::socksproxy::HiddenServiceConnection;
@@ -79,7 +79,8 @@ fn authority_trusted_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
 }
 
 fn hs_send_on_builder(builder: &mut CircuitBuilder<'_>, final_addr: Addr, message: &[u8]) -> io::Result<()> {
-    for wire_bytes in fragment_message(message, allium::fragment::DEFAULT_MTU) {
+    let mtu = fragment_mtu(builder.hop_count()).map_err(|e| io::Error::other(e.to_string()))?;
+    for wire_bytes in fragment_message(message, mtu) {
         builder.send(&wire_bytes, final_addr.clone(), EncryptOptions::default()).map_err(|e| io::Error::other(e.to_string()))?;
     }
     Ok(())

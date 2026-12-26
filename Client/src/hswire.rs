@@ -30,7 +30,9 @@
 
 use std::fmt;
 
-use crate::fragment::{Fragment, FragmentError, Fragmenter, Reassembler, decode_fragment, encode_fragment};
+use crate::cell::PAYLOAD_SIZE;
+use crate::fragment::{Fragment, FragmentError, Fragmenter, Reassembler, HEADER_SIZE, decode_fragment, encode_fragment};
+use crate::sizes::user_data_budget;
 
 /// A hidden-service control message could not be encoded/decoded. The one
 /// error type a caller handling untrusted network input needs to catch --
@@ -495,6 +497,26 @@ pub fn decode_rendezvous_data(data: &[u8]) -> Result<Vec<u8>, HsWireError> {
 // the two protocols never share mutable state)
 // ---------------------------------------------------------------------------
 
+/// Spare bytes left in each cell below the circuit's budget -- the same
+/// margin [`crate::fragment::DEFAULT_MTU`] keeps on three hops.
+const FRAGMENT_MARGIN: usize = 10;
+
+/// The largest fragment data size that fits a circuit of `hop_count` hops.
+///
+/// Every hop takes room out of the cell, so a size chosen for three hops is
+/// too big for the four-hop circuits a service builds through its vanguards.
+///
+/// # Errors
+/// [`HsWireError`] if a circuit that long leaves no room for any data.
+pub fn fragment_mtu(hop_count: usize) -> Result<usize, HsWireError> {
+    let budget = user_data_budget(hop_count, PAYLOAD_SIZE).map_err(|e| err(e.to_string()))?;
+    usize::try_from(budget)
+        .ok()
+        .and_then(|b| b.checked_sub(HEADER_SIZE + FRAGMENT_MARGIN))
+        .filter(|&mtu| mtu > 0)
+        .ok_or_else(|| err(format!("a {hop_count}-hop circuit leaves no room for data in a cell")))
+}
+
 /// Split a whole hidden-service control message into wire-ready cell
 /// payloads, ready to hand straight to a circuit's send.
 pub fn fragment_message(message: &[u8], mtu: usize) -> Vec<Vec<u8>> {
@@ -751,5 +773,28 @@ mod tests {
             result = r.push(f).unwrap();
         }
         assert_eq!(result.as_ref(), Some(&msg2));
+    }
+
+    #[test]
+    fn fragments_fit_a_cell_at_every_circuit_length() {
+        let message = vec![7u8; 70_000];
+        for hops in 1..=4 {
+            let mtu = fragment_mtu(hops).unwrap();
+            let mut reassembler = HsReassembler::new(64);
+            let mut received = None;
+            for wire in fragment_message(&message, mtu) {
+                crate::sizes::onion_size(wire.len(), hops).expect("fragment fits in a cell");
+                received = reassembler.push(&wire).unwrap().or(received);
+            }
+            assert_eq!(received.as_deref(), Some(&message[..]), "{hops} hops");
+        }
+    }
+
+    #[test]
+    fn fragment_mtu_shrinks_with_each_hop() {
+        assert_eq!(fragment_mtu(3).unwrap(), crate::fragment::DEFAULT_MTU);
+        assert_eq!(fragment_mtu(4).unwrap(), 850);
+        assert!(fragment_mtu(0).is_err());
+        assert!(fragment_mtu(100).is_err());
     }
 }
