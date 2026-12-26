@@ -27,26 +27,50 @@ use std::time::{Duration, Instant};
 
 use allium::circuit::EncryptOptions;
 use allium::congestion::CongestionController;
-use allium::fragment::{decode_fragment, FragmentError, Reassembler};
+use allium::fragment::{decode_fragment, FragmentError, Reassembled, ReassemblyLimits, ReassemblyTable};
 use allium::socks::{DATAGRAM_MAGIC, MAGIC};
 
 use crate::helpers::{encode_ack_frame, ACK_EVERY_BYTES};
 use crate::owned_circuit::OwnedCircuit;
 
-/// Matches `allium::socksproxy`'s own reassembler bound, so a return-path
-/// stream cannot be made to buffer more out-of-order data than the SOCKS
-/// server itself would tolerate for a forward one.
+/// Most out-of-order fragments one return-path stream may hold. Well above
+/// the exit's send window (2,048 unacknowledged fragments per stream), so a
+/// real stream never reaches it.
 const MAX_PENDING: usize = 4096;
 
 /// Most distinct stream ids `receive` will track reassembly state for at
 /// once (matches `allium::socksproxy`'s own `MAX_REASSEMBLERS`). A fragment
 /// is exit-chosen data this client did not initiate, so nothing here ties
 /// a stream id back to a CONNECT this client actually sent -- without a
-/// cap, a malicious exit can keep minting fresh stream ids (each good for
-/// up to `MAX_PENDING` buffered chunks across `reassemblers`,
-/// `ack_progress` and `last_acked`) and the tables grow without bound
-/// until the client is killed for memory use.
+/// cap, a malicious exit can keep minting fresh stream ids and the tables
+/// (`reassemblers`, `ack_progress`, `last_acked`) grow without bound until
+/// the client is killed for memory use.
 const MAX_RETURN_REASSEMBLERS: usize = 1024;
+
+/// Most memory one return-path stream may hold out of order (data bytes
+/// plus a per-fragment overhead, see `allium::fragment::ReassemblyTable`).
+///
+/// The two counts above were the only bounds, and together they allowed
+/// about 4 GB per circuit: 1,024 exit-invented streams of 4,096 fragments
+/// of about a kilobyte each, none starting at offset 0 so nothing drained.
+///
+/// An honest exit keeps at most 2,048 fragments (about 2 MB) unacknowledged
+/// on a stream, so this is roughly twice the most a real stream can have
+/// waiting behind one lost fragment.
+const MAX_RETURN_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most memory held out of order across every stream on this circuit. A
+/// fragment that would exceed it is dropped without being acknowledged, so
+/// an honest exit resends it; only a circuit with many streams stalled on
+/// loss at once is slowed by this, and a hostile exit is held to it.
+const MAX_RETURN_REASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
+
+const RETURN_REASSEMBLY_LIMITS: ReassemblyLimits = ReassemblyLimits {
+    max_streams: MAX_RETURN_REASSEMBLERS,
+    max_chunks_per_stream: MAX_PENDING,
+    max_stream_cost: MAX_RETURN_STREAM_BYTES,
+    max_total_cost: MAX_RETURN_REASSEMBLY_BYTES,
+};
 
 /// One return-path read's outcome: `stream_id` is `None` for a whole
 /// control/datagram frame (see the field doc on the Python original this
@@ -65,7 +89,7 @@ pub struct CircuitTransport {
     /// Stream ids the exit has signalled as finished (FIN received),
     /// consumed and cleared by `pump_return_path` as it notices each one.
     finished_streams: Mutex<std::collections::HashSet<u32>>,
-    reassemblers: Mutex<HashMap<u32, Reassembler>>,
+    reassemblers: Mutex<ReassemblyTable<u32>>,
     ack_progress: Mutex<HashMap<u32, u64>>,
     last_acked: Mutex<HashMap<u32, u64>>,
     /// Bounded, insertion-ordered (a `Vec` of keys alongside the map, same
@@ -91,7 +115,7 @@ impl CircuitTransport {
             received_cells: AtomicU64::new(0),
             window_overruns: AtomicU64::new(0),
             finished_streams: Mutex::new(std::collections::HashSet::new()),
-            reassemblers: Mutex::new(HashMap::new()),
+            reassemblers: Mutex::new(ReassemblyTable::new(RETURN_REASSEMBLY_LIMITS)),
             ack_progress: Mutex::new(HashMap::new()),
             last_acked: Mutex::new(HashMap::new()),
             completed: Mutex::new((HashMap::new(), Vec::new())),
@@ -266,17 +290,15 @@ impl CircuitTransport {
         }
 
         let mut reassemblers = self.reassemblers.lock().unwrap();
-        if !reassemblers.contains_key(&fragment.stream_id) && reassemblers.len() >= MAX_RETURN_REASSEMBLERS {
-            // Table full of distinct stream ids: refuse to track a new one
-            // rather than grow without bound (see `MAX_RETURN_REASSEMBLERS`).
-            // A live stream already being reassembled is never evicted to
-            // make room -- dropping its position would corrupt it.
-            return Ok(Received { stream_id: Some(fragment.stream_id), payload: Vec::new() });
-        }
-        let reassembler = reassemblers.entry(fragment.stream_id).or_insert_with(|| Reassembler::new(fragment.stream_id, MAX_PENDING));
-        let data = match reassembler.push(&fragment) {
-            Ok(data) => data,
-            Err(FragmentError(_)) => {
+        let (data, finished) = match reassemblers.push(&fragment.stream_id, &fragment) {
+            Reassembled::Data { bytes, finished } => (bytes, finished),
+            // Refused by a bound (see `RETURN_REASSEMBLY_LIMITS`): the table
+            // is full of distinct stream ids, or this fragment would have to
+            // be buffered past the stream's or the circuit's memory budget.
+            // Nothing is recorded and nothing is acknowledged, so an honest
+            // exit resends it. A stream already being reassembled is never
+            // evicted to make room -- dropping its position would corrupt it.
+            Reassembled::Dropped => {
                 return Ok(Received { stream_id: Some(fragment.stream_id), payload: Vec::new() });
             }
         };
@@ -291,7 +313,6 @@ impl CircuitTransport {
         };
         drop(ack_progress);
 
-        let finished = reassembler.finished();
         if finished {
             self.finished_streams.lock().unwrap().insert(fragment.stream_id);
         }
@@ -522,5 +543,61 @@ mod tests {
         }
         let data = started.elapsed();
         assert!(data > Duration::from_millis(300), "ordinary sends must keep their jitter, took only {data:?}");
+    }
+
+    /// A hostile exit picks the stream ids on the return path, so it can
+    /// invent as many as it likes and send each one fragments that never
+    /// start at offset 0. Counted only by streams and fragments, that came
+    /// to about 4 GB per circuit; it must stay inside the byte budget.
+    #[test]
+    fn a_hostile_exits_out_of_order_flood_stays_inside_the_circuits_memory_budget() {
+        use allium::fragment::Fragment;
+
+        let transport = CircuitTransport::new(one_hop_owned_circuit(), false);
+        let mut table = transport.reassemblers.lock().unwrap();
+        let data = vec![0u8; 936];
+        let (mut offered, mut taken) = (0u64, 0u64);
+        // 300 invented streams, 400 full-size fragments each: about 112 MB offered.
+        for stream_id in 1..=300u32 {
+            for i in 1..=400u32 {
+                let fragment = Fragment { stream_id, offset: i * 936, fin: false, data: data.clone() };
+                offered += 936;
+                if table.push(&stream_id, &fragment) != Reassembled::Dropped {
+                    taken += 936;
+                }
+            }
+        }
+        assert!(offered > 100 * 1024 * 1024);
+        assert!(taken as usize <= MAX_RETURN_REASSEMBLY_BYTES, "{taken} bytes were buffered");
+        assert!(table.buffered_cost() <= MAX_RETURN_REASSEMBLY_BYTES);
+        assert!(table.len() <= MAX_RETURN_REASSEMBLERS);
+
+        // One stream on its own is held to its own, smaller budget.
+        let mut table: ReassemblyTable<u32> = ReassemblyTable::new(RETURN_REASSEMBLY_LIMITS);
+        for i in 1..=MAX_PENDING as u32 {
+            table.push(&7, &Fragment { stream_id: 7, offset: i * 936, fin: false, data: data.clone() });
+        }
+        assert!(table.buffered_cost() <= MAX_RETURN_STREAM_BYTES);
+    }
+
+    /// The budget must not get in the way of a real download: the most an
+    /// honest exit can have in flight on one stream (its 2,048-fragment send
+    /// window) all arriving behind one lost fragment is buffered in full and
+    /// delivered the moment the missing fragment turns up.
+    #[test]
+    fn a_full_send_window_behind_one_lost_fragment_is_buffered_and_then_delivered() {
+        use allium::fragment::Fragment;
+
+        let mut table: ReassemblyTable<u32> = ReassemblyTable::new(RETURN_REASSEMBLY_LIMITS);
+        let data = vec![5u8; 936];
+        for i in 1..2048u32 {
+            let fragment = Fragment { stream_id: 3, offset: i * 936, fin: false, data: data.clone() };
+            assert_eq!(table.push(&3, &fragment), Reassembled::Data { bytes: Vec::new(), finished: false }, "fragment {i} was refused");
+        }
+        match table.push(&3, &Fragment { stream_id: 3, offset: 0, fin: false, data: data.clone() }) {
+            Reassembled::Data { bytes, finished: false } => assert_eq!(bytes.len(), 2048 * 936),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(table.buffered_cost(), 0);
     }
 }

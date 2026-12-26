@@ -29,7 +29,8 @@
 //! so both a SOCKS5 CONNECT stream and a future UDP ASSOCIATE can use it,
 //! and it is unit-testable without a network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 
 /// Fixed size of the fragment header (stream id + offset + flags).
 pub const HEADER_SIZE: usize = 4 + 4 + 1;
@@ -148,6 +149,8 @@ pub struct Reassembler {
     /// Bounds memory if a gap is never filled before FIN.
     pub max_pending: usize,
     chunks: BTreeMap<u32, Vec<u8>>,
+    /// Sum of the lengths of everything in `chunks`, kept in step by `push`.
+    pending_bytes: usize,
     next: u32,
     size: u32,
     seen_fin: bool,
@@ -156,7 +159,7 @@ pub struct Reassembler {
 
 impl Reassembler {
     pub fn new(stream_id: u32, max_pending: usize) -> Self {
-        Reassembler { stream_id, max_pending, chunks: BTreeMap::new(), next: 0, size: 0, seen_fin: false, finished: false }
+        Reassembler { stream_id, max_pending, chunks: BTreeMap::new(), pending_bytes: 0, next: 0, size: 0, seen_fin: false, finished: false }
     }
 
     /// The stream's total length once FIN is seen; `0` before then.
@@ -167,6 +170,22 @@ impl Reassembler {
     /// `true` once the FIN fragment has been delivered in order.
     pub fn finished(&self) -> bool {
         self.finished
+    }
+
+    /// Offset of the next in-order byte this reassembler is waiting for. A
+    /// fragment at exactly this offset is consumed at once, never buffered.
+    pub fn expected_offset(&self) -> u32 {
+        self.next
+    }
+
+    /// Data bytes currently held out of order, waiting on an earlier gap.
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// Fragments currently held out of order.
+    pub fn pending_chunks(&self) -> usize {
+        self.chunks.len()
     }
 
     /// Feed one fragment; return the newly contiguous bytes (maybe empty).
@@ -210,7 +229,9 @@ impl Reassembler {
             // now that the size is known.
             let stray: Vec<u32> = self.chunks.range(self.size..).map(|(&k, _)| k).collect();
             for off in stray {
-                self.chunks.remove(&off);
+                if let Some(chunk) = self.chunks.remove(&off) {
+                    self.pending_bytes -= chunk.len();
+                }
             }
         }
 
@@ -226,6 +247,7 @@ impl Reassembler {
         } else if self.seen_fin && fragment.offset >= self.size {
             // out of range: cannot belong to this stream
         } else {
+            self.pending_bytes += fragment.data.len();
             self.chunks.insert(fragment.offset, fragment.data.clone());
         }
 
@@ -244,6 +266,7 @@ impl Reassembler {
             // a stall. Saturating instead only ever stalls, matching
             // `size`'s own fix and its rationale above.
             self.next = self.next.saturating_add(chunk.len() as u32);
+            self.pending_bytes -= chunk.len();
             out.extend_from_slice(&chunk);
         }
 
@@ -258,8 +281,8 @@ impl Reassembler {
         // with no signal to the caller. The farthest offset is the least
         // likely to be needed soon and the most likely to be spurious.
         if self.chunks.len() > self.max_pending {
-            if let Some((&farthest, _)) = self.chunks.iter().next_back() {
-                self.chunks.remove(&farthest);
+            if let Some((_, chunk)) = self.chunks.pop_last() {
+                self.pending_bytes -= chunk.len();
             }
         }
 
@@ -267,6 +290,125 @@ impl Reassembler {
             self.finished = true;
         }
         Ok(out)
+    }
+}
+
+/// Memory charged for one buffered fragment on top of its data bytes: the
+/// map entry and the allocation that hold it. Without this, a sender could
+/// fill a table with thousands of empty or one-byte fragments that cost
+/// real memory while counting as almost nothing.
+pub const CHUNK_OVERHEAD: usize = 64;
+
+/// Bounds for a [`ReassemblyTable`]. "Cost" is the data bytes held out of
+/// order plus [`CHUNK_OVERHEAD`] per held fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReassemblyLimits {
+    /// Most streams tracked at once. A fragment for a new stream beyond
+    /// this is dropped; a tracked stream is never evicted to make room.
+    pub max_streams: usize,
+    /// Most out-of-order fragments one stream may hold (see
+    /// [`Reassembler::max_pending`]).
+    pub max_chunks_per_stream: usize,
+    /// Most cost one stream may hold out of order.
+    pub max_stream_cost: usize,
+    /// Most cost held out of order across every stream in the table.
+    pub max_total_cost: usize,
+}
+
+/// What [`ReassemblyTable::push`] did with a fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reassembled {
+    /// The fragment was taken. `bytes` is the newly contiguous data (empty
+    /// if it was buffered or was a duplicate); `finished` is whether the
+    /// stream is now complete.
+    Data { bytes: Vec<u8>, finished: bool },
+    /// The fragment was dropped by a bound and changed nothing. The sender
+    /// has not been told it arrived, so a real one is retransmitted.
+    Dropped,
+}
+
+/// Reassembly state for many streams whose ids the *sender* chooses, held
+/// to a fixed memory budget.
+///
+/// A peer that picks the stream ids (an exit, on a client's return path)
+/// can invent as many as it likes and send each one fragments that skip
+/// offset 0, so nothing ever drains. Counting streams and fragments alone
+/// still allowed gigabytes: 1,024 streams of 4,096 fragments of about a
+/// kilobyte each. This table also counts bytes, per stream and in total,
+/// and drops a fragment that would exceed either. Only fragments that
+/// would be *buffered* are charged: one that arrives in order is consumed
+/// at once and costs nothing.
+pub struct ReassemblyTable<K> {
+    limits: ReassemblyLimits,
+    map: HashMap<K, Reassembler>,
+    /// Sum of [`Self::cost_of`] over `map`; kept in step by `push`/`remove`.
+    cost_total: usize,
+}
+
+impl<K: Eq + Hash + Clone> ReassemblyTable<K> {
+    pub fn new(limits: ReassemblyLimits) -> Self {
+        ReassemblyTable { limits, map: HashMap::new(), cost_total: 0 }
+    }
+
+    fn cost_of(r: &Reassembler) -> usize {
+        r.pending_bytes() + r.pending_chunks() * CHUNK_OVERHEAD
+    }
+
+    /// Feed one fragment for `key`'s stream, creating its reassembler on
+    /// first use. See [`Reassembled`].
+    pub fn push(&mut self, key: &K, fragment: &Fragment) -> Reassembled {
+        let (held, expected) = match self.map.get(key) {
+            Some(r) => (Self::cost_of(r), r.expected_offset()),
+            None => {
+                if self.map.len() >= self.limits.max_streams {
+                    return Reassembled::Dropped;
+                }
+                (0, 0)
+            }
+        };
+        // Anything not at the expected offset is either buffered or (if it
+        // is old or a duplicate) ignored; charge it as if buffered.
+        if fragment.offset != expected {
+            let cost = fragment.data.len() + CHUNK_OVERHEAD;
+            if held + cost > self.limits.max_stream_cost || self.cost_total + cost > self.limits.max_total_cost {
+                return Reassembled::Dropped;
+            }
+        }
+        let max_chunks = self.limits.max_chunks_per_stream;
+        let reassembler = self.map.entry(key.clone()).or_insert_with(|| Reassembler::new(fragment.stream_id, max_chunks));
+        let Ok(bytes) = reassembler.push(fragment) else {
+            // Only possible if the caller files two stream ids under one key.
+            return Reassembled::Dropped;
+        };
+        let finished = reassembler.finished();
+        self.cost_total = self.cost_total - held + Self::cost_of(reassembler);
+        Reassembled::Data { bytes, finished }
+    }
+
+    /// Forget `key`'s stream and release what it held. Returns whether it
+    /// was being tracked.
+    pub fn remove(&mut self, key: &K) -> bool {
+        match self.map.remove(key) {
+            Some(r) => {
+                self.cost_total -= Self::cost_of(&r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Streams currently tracked.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Cost currently held out of order across every stream.
+    pub fn buffered_cost(&self) -> usize {
+        self.cost_total
     }
 }
 
@@ -433,6 +575,182 @@ mod tests {
         assert!(r.chunks.contains_key(&10));
         assert!(r.chunks.contains_key(&20));
         assert!(!r.chunks.contains_key(&30));
+    }
+
+    #[test]
+    fn reassembler_pending_bytes_tracks_every_way_a_chunk_leaves() {
+        let frag = |offset: u32, fin: bool, data: &[u8]| Fragment { stream_id: 0, offset, fin, data: data.to_vec() };
+        let check = |r: &Reassembler| assert_eq!(r.pending_bytes(), r.chunks.values().map(Vec::len).sum::<usize>());
+
+        // buffered, then consumed once the gap fills
+        let mut r = Reassembler::new(0, 4096);
+        r.push(&frag(3, false, b"def")).unwrap();
+        r.push(&frag(6, false, b"gh")).unwrap();
+        assert_eq!((r.pending_bytes(), r.pending_chunks(), r.expected_offset()), (5, 2, 0));
+        assert_eq!(r.push(&frag(0, false, b"abc")).unwrap(), b"abcdefgh");
+        assert_eq!((r.pending_bytes(), r.pending_chunks(), r.expected_offset()), (0, 0, 8));
+
+        // a duplicate offset is not counted twice
+        r.push(&frag(20, false, b"xy")).unwrap();
+        r.push(&frag(20, false, b"xy")).unwrap();
+        assert_eq!(r.pending_bytes(), 2);
+        check(&r);
+
+        // purged as stray when FIN reveals the stream is shorter
+        r.push(&frag(8, true, b"!")).unwrap();
+        assert_eq!((r.pending_bytes(), r.pending_chunks()), (0, 0));
+        assert!(r.finished());
+
+        // evicted for being over the chunk cap
+        let mut r = Reassembler::new(0, 2);
+        for offset in [10, 20, 30] {
+            r.push(&frag(offset, false, b"zzzz")).unwrap();
+        }
+        assert_eq!((r.pending_bytes(), r.pending_chunks()), (8, 2));
+        check(&r);
+    }
+
+    // -- ReassemblyTable: sender-chosen stream ids under a memory budget --
+
+    fn limits() -> ReassemblyLimits {
+        ReassemblyLimits { max_streams: 4, max_chunks_per_stream: 4096, max_stream_cost: 1000, max_total_cost: 2500 }
+    }
+
+    fn part(stream_id: u32, offset: u32, fin: bool, data: &[u8]) -> Fragment {
+        Fragment { stream_id, offset, fin, data: data.to_vec() }
+    }
+
+    fn taken(bytes: &[u8], finished: bool) -> Reassembled {
+        Reassembled::Data { bytes: bytes.to_vec(), finished }
+    }
+
+    #[test]
+    fn table_reassembles_streams_independently_and_frees_what_it_held() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        assert_eq!(t.push(&1, &part(1, 2, true, b"cd")), taken(b"", false));
+        assert_eq!(t.push(&2, &part(2, 0, false, b"xy")), taken(b"xy", false));
+        assert_eq!(t.buffered_cost(), 2 + CHUNK_OVERHEAD, "only stream 1's out-of-order fragment is charged");
+        assert_eq!(t.push(&1, &part(1, 0, false, b"ab")), taken(b"abcd", true));
+        assert_eq!(t.buffered_cost(), 0);
+        assert_eq!(t.len(), 2);
+        assert!(t.remove(&1));
+        assert!(!t.remove(&1));
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn table_in_order_data_is_never_charged_or_refused() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        let block = vec![7u8; 900];
+        let mut offset = 0u32;
+        for _ in 0..50 {
+            // 45,000 bytes through a stream whose out-of-order budget is 1,000
+            assert_eq!(t.push(&1, &part(1, offset, false, &block)), taken(&block, false));
+            offset += 900;
+        }
+        assert_eq!(t.buffered_cost(), 0);
+    }
+
+    #[test]
+    fn table_holds_one_stream_to_its_own_budget() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        let block = vec![1u8; 300];
+        let outcomes: Vec<bool> = (1..=10u32).map(|i| t.push(&1, &part(1, i * 1000, false, &block)) != Reassembled::Dropped).collect();
+        // each costs 364; two fit in 1,000, the third would not
+        assert_eq!(outcomes, [true, true, false, false, false, false, false, false, false, false]);
+        assert_eq!(t.buffered_cost(), 2 * (300 + CHUNK_OVERHEAD));
+        // the stream still works: the head arrives and everything held drains
+        let head = vec![2u8; 1000];
+        match t.push(&1, &part(1, 0, false, &head)) {
+            Reassembled::Data { bytes, finished: false } => assert_eq!(bytes.len(), 1300),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(t.buffered_cost(), 300 + CHUNK_OVERHEAD, "the chunk at 2000 is still waiting for 1300..2000");
+    }
+
+    #[test]
+    fn table_holds_all_streams_together_to_the_total_budget() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        let block = vec![1u8; 300];
+        let mut accepted = 0;
+        for stream in 1..=4u32 {
+            for i in 1..=2u32 {
+                if t.push(&stream, &part(stream, i * 1000, false, &block)) != Reassembled::Dropped {
+                    accepted += 1;
+                }
+            }
+        }
+        // 8 fragments of cost 364 were offered (2,912); only 6 fit in 2,500
+        assert_eq!(accepted, 6);
+        assert!(t.buffered_cost() <= 2500);
+        // freeing one stream makes room again
+        assert!(t.remove(&1));
+        assert_ne!(t.push(&4, &part(4, 2000, false, &block)), Reassembled::Dropped);
+    }
+
+    #[test]
+    fn table_charges_empty_and_tiny_fragments_their_overhead() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        let mut accepted = 0;
+        for i in 1..=5000u32 {
+            if t.push(&1, &part(1, i * 10, false, b"")) != Reassembled::Dropped {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 1000 / CHUNK_OVERHEAD, "empty fragments are bounded by their overhead, not free");
+    }
+
+    #[test]
+    fn table_refuses_new_streams_when_full_without_evicting_a_tracked_one() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        for stream in 1..=4u32 {
+            assert_ne!(t.push(&stream, &part(stream, 5, false, b"x")), Reassembled::Dropped);
+        }
+        assert_eq!(t.push(&5, &part(5, 0, false, b"x")), Reassembled::Dropped);
+        assert_eq!(t.len(), 4);
+        // every tracked stream kept its position
+        for stream in 1..=4u32 {
+            assert_eq!(t.push(&stream, &part(stream, 0, false, b"01234")), taken(b"01234x", false));
+        }
+    }
+
+    #[test]
+    fn table_a_dropped_fragment_for_an_unknown_stream_leaves_no_entry() {
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(ReassemblyLimits { max_stream_cost: 100, ..limits() });
+        assert_eq!(t.push(&9, &part(9, 50, false, &[0u8; 200])), Reassembled::Dropped);
+        assert!(t.is_empty());
+        assert_eq!(t.buffered_cost(), 0);
+    }
+
+    #[test]
+    fn table_cost_stays_in_step_with_what_is_actually_held() {
+        // Random-ish traffic over a few streams: after every push the running
+        // total must equal a fresh sum, and never exceed the budget.
+        let mut t: ReassemblyTable<u32> = ReassemblyTable::new(limits());
+        let mut seed: u32 = 0x1234_5678;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        // Far fewer rounds under Miri (CI runs this module there), which is
+        // slow; the full run happens in the ordinary test job.
+        let rounds = if cfg!(miri) { 500 } else { 20_000 };
+        for _ in 0..rounds {
+            let stream = next() % 4;
+            let offset = (next() % 40) * 50;
+            let len = (next() % 120) as usize;
+            let fin = next() % 97 == 0;
+            t.push(&stream, &part(stream, offset, fin, &vec![0u8; len]));
+            let fresh: usize = t.map.values().map(ReassemblyTable::<u32>::cost_of).sum();
+            assert_eq!(t.buffered_cost(), fresh);
+            assert!(fresh <= 2500);
+            for r in t.map.values() {
+                assert!(ReassemblyTable::<u32>::cost_of(r) <= 1000);
+            }
+            if next() % 500 == 0 {
+                t.remove(&stream);
+            }
+        }
     }
 }
 

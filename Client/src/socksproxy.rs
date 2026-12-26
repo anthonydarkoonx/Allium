@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fragment::{decode_fragment, encode_fragment, Fragment, Reassembler, DEFAULT_MTU};
+use crate::fragment::{decode_fragment, encode_fragment, Fragment, Reassembled, ReassemblyLimits, ReassemblyTable, DEFAULT_MTU};
 use crate::socks::{
     self, decode_reply, encode_datagram_request, encode_request, DatagramRequest, StreamReply,
     StreamRequest, ADDR_UNSUPPORTED, COMMAND_UNSUPPORTED, CONNECT, CONNECTION_REFUSED,
@@ -116,6 +116,11 @@ const MAX_PENDING_WRITE_STREAMS: usize = 64;
 const MAX_STREAM_MARKERS: usize = 65_536;
 /// Most live reassemblers in `deliver_data`'s table.
 const MAX_REASSEMBLERS: usize = 1024;
+/// Most memory one stream, and all streams together, may hold out of order
+/// in `deliver_data`'s table (see `crate::fragment::ReassemblyTable`). The
+/// stream and fragment counts alone allowed about 4 GB.
+const MAX_REASSEMBLER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
 /// Longest a write to a client's local socket may block before that
 /// stream is dropped. Bounds how long a client that stops reading can hold
 /// up whichever caller (the relay loop, a return-path delivery) is writing
@@ -510,7 +515,7 @@ pub struct SocksServer {
 
     udp_associations: Mutex<HashMap<u32, Arc<UdpAssociation>>>,
 
-    reassemblers: Mutex<HashMap<StreamKey, Reassembler>>,
+    reassemblers: Mutex<ReassemblyTable<StreamKey>>,
     writers: Mutex<HashMap<StreamKey, TcpStream>>,
     pending_write: Mutex<HashMap<StreamKey, Vec<u8>>>,
     closed_streams: Mutex<HashSet<StreamKey>>,
@@ -555,7 +560,12 @@ impl SocksServer {
             expected_circuit: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             udp_associations: Mutex::new(HashMap::new()),
-            reassemblers: Mutex::new(HashMap::new()),
+            reassemblers: Mutex::new(ReassemblyTable::new(ReassemblyLimits {
+                max_streams: MAX_REASSEMBLERS,
+                max_chunks_per_stream: DEFAULT_MAX_PENDING,
+                max_stream_cost: MAX_REASSEMBLER_BYTES,
+                max_total_cost: MAX_REASSEMBLY_BYTES,
+            })),
             writers: Mutex::new(HashMap::new()),
             pending_write: Mutex::new(HashMap::new()),
             closed_streams: Mutex::new(HashSet::new()),
@@ -1422,17 +1432,13 @@ impl SocksServer {
             Ok(f) => f,
             Err(_) => return Vec::new(),
         };
-        let data = {
-            let mut reassemblers = self.reassemblers.lock().unwrap();
-            if !reassemblers.contains_key(&key) && reassemblers.len() >= MAX_REASSEMBLERS {
-                return Vec::new(); // table full: ignore fragments for new, unknown streams
-            }
-            let reassembler =
-                reassemblers.entry(key.clone()).or_insert_with(|| Reassembler::new(stream_id, DEFAULT_MAX_PENDING));
-            match reassembler.push(&frag) {
-                Ok(d) => d,
-                Err(_) => return Vec::new(),
-            }
+        if frag.stream_id != stream_id {
+            return Vec::new(); // not this stream's fragment
+        }
+        let data = match self.reassemblers.lock().unwrap().push(&key, &frag) {
+            Reassembled::Data { bytes, .. } => bytes,
+            // Table full of other streams, or over a memory budget: ignored.
+            Reassembled::Dropped => return Vec::new(),
         };
         if !data.is_empty() {
             // See `write_to_stream`'s doc comment: clone the handle under
@@ -2442,6 +2448,25 @@ mod tests {
             server.deliver_data(id, &encode_fragment(&frag), None);
         }
         assert!(server.reassemblers.lock().unwrap().len() <= MAX_REASSEMBLERS);
+    }
+
+    #[test]
+    fn test_out_of_order_return_data_is_held_to_a_byte_budget() {
+        let server = SocksServer::new(Arc::new(|_d: &[u8]| {}), SocksServerOptions::default()).unwrap();
+        let data = vec![0u8; 900];
+        // 200 streams of 300 fragments that never start at offset 0: 54 MB offered.
+        for id in 1..=200u32 {
+            for i in 1..=300u32 {
+                let frag = Fragment { stream_id: id, offset: i * 900, fin: false, data: data.clone() };
+                server.deliver_data(id, &encode_fragment(&frag), None);
+            }
+        }
+        assert!(server.reassemblers.lock().unwrap().buffered_cost() <= MAX_REASSEMBLY_BYTES);
+        // A fragment filed under the wrong stream id is ignored, not stored.
+        let before = server.reassemblers.lock().unwrap().len();
+        let stray = Fragment { stream_id: 9_999, offset: 5, fin: false, data: vec![1] };
+        server.deliver_data(9_998, &encode_fragment(&stray), None);
+        assert_eq!(server.reassemblers.lock().unwrap().len(), before);
     }
 
     // -- hidden-service session end: clean close / lost frame vs harmless drop --
