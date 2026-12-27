@@ -1,6 +1,6 @@
 # Allium documentation
 
-This is the operator and user guide for Allium v12.02. For a short overview and a five-minute start, see [`README.md`](README.md).
+This is the operator and user guide for Allium v12.03. For a short overview and a five-minute start, see [`README.md`](README.md).
 
 The guide was checked against the v11.43 source and binaries, and updated for later changes where they apply. Where a behaviour is a limitation or an open gap, it says so. Defaults quoted below are meant to be the ones in this release.
 
@@ -633,7 +633,7 @@ The release includes `vendor/` and `vendor-server/`, so the build on the server 
 (cd Authority && cargo test --release)
 ```
 
-At v12.02 these run 702, 872 and 882 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
+At v12.03 these run 696, 872 and 882 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
 
 ### 10.2 Fuzz test
 

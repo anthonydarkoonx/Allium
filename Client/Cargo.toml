@@ -1,6 +1,6 @@
 [package]
 name = "allium"
-version = "12.2.0"
+version = "12.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Allium -- a custom UDP-based onion routing protocol (Rust port)"
