@@ -140,17 +140,7 @@ pub enum HiddenServiceError {
     /// expires or is pruned. Never raised for a rotation of an identity
     /// already held.
     StoreFull(String),
-    /// A rendezvous-session frame was authentic but is one this side already
-    /// received (a duplicate or replay). Harmless to drop: nothing is
-    /// delivered twice.
-    SessionReplay(String),
-    /// A rendezvous-session frame was authentic but arrived ahead of the one
-    /// expected, so at least one earlier frame was dropped or reordered.
-    /// Unrecoverable: the stream would have a hole in it, so the session
-    /// must end.
-    SessionGap(String),
-    /// A frame arrived after the peer's authenticated close, or the
-    /// operation is not allowed once this side has closed. Fatal.
+    /// The operation is not allowed once this side has closed.
     SessionClosed(String),
     /// Any other input-validation failure.
     Other(String),
@@ -169,8 +159,6 @@ impl std::fmt::Display for HiddenServiceError {
             | HiddenServiceError::RendezvousAuthFailed(m)
             | HiddenServiceError::Io(m)
             | HiddenServiceError::StoreFull(m)
-            | HiddenServiceError::SessionReplay(m)
-            | HiddenServiceError::SessionGap(m)
             | HiddenServiceError::SessionClosed(m)
             | HiddenServiceError::Other(m) => write!(f, "{m}"),
         }
@@ -1164,12 +1152,12 @@ pub fn decode_rendezvous_handshake(data: &[u8]) -> Result<([u8; 32], [u8; 32]), 
 /// the same inputs, one key per direction so neither side ever encrypts and
 /// decrypts under the same key. Returns
 /// `(key_client_to_service, key_service_to_client)`.
-/// Domain-separation label for the session keys. `v3` is the sequenced,
-/// direction-bound frame format of [`HsSession`]; `v2` was the unsequenced
-/// one. The label change means a `v2` peer and a `v3` peer derive different
+/// Domain-separation label for the session keys. `v4` is the acknowledged,
+/// one-cell-per-frame format carried by [`crate::hstunnel`]; `v3` had neither.
+/// The label change means a `v3` peer and a `v4` peer derive different
 /// keys, so a mismatched pair fails cleanly at the first data frame instead
 /// of one side misreading the other's framing.
-const HS_SESSION_KEY_LABEL: &[u8] = b"allium-hs-session-v3";
+const HS_SESSION_KEY_LABEL: &[u8] = b"allium-hs-session-v4";
 
 pub fn derive_session_keys(rendezvous_shared: &[u8], intro_secret: &[u8]) -> ([u8; 32], [u8; 32]) {
     let mut ikm = Vec::with_capacity(rendezvous_shared.len() + intro_secret.len());
@@ -1194,7 +1182,7 @@ pub fn derive_session_keys(rendezvous_shared: &[u8], intro_secret: &[u8]) -> ([u
 /// start counting from the same key, never collide.
 pub struct HsSession {
     send: Mutex<HsSendState>,
-    recv: Mutex<HsRecvState>,
+    recv: Mutex<crate::crypto::SaltAead>,
     /// Direction byte bound into every frame's associated data: 1 =
     /// client-to-service, 2 = service-to-client.
     send_dir: u8,
@@ -1207,23 +1195,20 @@ struct HsSendState {
     closed: bool,
 }
 
-struct HsRecvState {
-    aead: crate::crypto::SaltAead,
-    expected_seq: u64,
-    closed: bool,
-}
-
-/// What one opened session frame carried.
+/// One authenticated frame from the other side. Ordering, repeats and loss
+/// are handled by [`crate::hstunnel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HsFrame {
-    /// Application bytes.
-    Data(Vec<u8>),
-    /// The peer's authenticated end-of-stream. Nothing valid follows it.
-    Close,
+pub enum OpenedFrame {
+    Data { seq: u64, data: Vec<u8> },
+    Close { seq: u64 },
+    /// Every frame below `next` was delivered; bit `i` of `bitmap` says frame
+    /// `next + 1 + i` is held as well.
+    Ack { next: u64, bitmap: u128 },
 }
 
 const HS_FRAME_DATA: u8 = 0;
 const HS_FRAME_CLOSE: u8 = 1;
+const HS_FRAME_ACK: u8 = 2;
 const HS_DIR_CLIENT_TO_SERVICE: u8 = 1;
 const HS_DIR_SERVICE_TO_CLIENT: u8 = 2;
 /// kind (1) + sequence number (8), sent in the clear ahead of the sealed body.
@@ -1245,7 +1230,7 @@ impl HsSession {
             if is_service { (HS_DIR_SERVICE_TO_CLIENT, HS_DIR_CLIENT_TO_SERVICE) } else { (HS_DIR_CLIENT_TO_SERVICE, HS_DIR_SERVICE_TO_CLIENT) };
         Ok(HsSession {
             send: Mutex::new(HsSendState { aead: send, next_seq: 0, closed: false }),
-            recv: Mutex::new(HsRecvState { aead: recv, expected_seq: 0, closed: false }),
+            recv: Mutex::new(recv),
             send_dir,
             recv_dir,
         })
@@ -1298,76 +1283,47 @@ impl HsSession {
         self.seal_frame(HS_FRAME_CLOSE, &[])
     }
 
-    /// Whether the peer's authenticated close has been received. A tunnel
-    /// that ended while this is still `false` was cut off, not finished.
-    pub fn peer_closed(&self) -> bool {
-        self.recv.lock().unwrap().closed
-    }
-
-    /// Open one frame from the other side, enforcing strict sequencing.
-    ///
-    /// The frame is authenticated *first* (so a forged frame cannot steer the
-    /// session by claiming a sequence number), then its number is checked:
-    /// it must be exactly the next expected one. The counter only advances
-    /// on success, so a rejected frame changes nothing.
+    /// Seal an acknowledgement. It takes no sequence number of its own:
+    /// `next` travels, authenticated, in the number's place.
     ///
     /// # Errors
-    /// - [`HiddenServiceError::Other`]: too short, unknown kind, or failed
-    ///   authentication (tampered, wrong direction, wrong key). Dropped.
-    /// - [`HiddenServiceError::SessionReplay`]: authentic but already seen.
-    ///   Dropped.
-    /// - [`HiddenServiceError::SessionGap`]: authentic but ahead of
-    ///   expected (a frame was lost or reordered). Fatal.
-    /// - [`HiddenServiceError::SessionClosed`]: arrived after the peer's
-    ///   close. Fatal.
-    pub fn open_frame(&self, sealed: &[u8]) -> Result<HsFrame, HiddenServiceError> {
+    /// [`HiddenServiceError::Other`] if sealing fails.
+    pub fn seal_ack(&self, next: u64, bitmap: u128) -> Result<Vec<u8>, HiddenServiceError> {
+        let mut send = self.send.lock().unwrap();
+        let aad = Self::frame_aad(self.send_dir, HS_FRAME_ACK, next);
+        let body = send.aead.seal(&bitmap.to_be_bytes(), &aad).map_err(|e| HiddenServiceError::Other(e.to_string()))?;
+        let mut out = vec![HS_FRAME_ACK];
+        out.extend_from_slice(&next.to_be_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Authenticate and decrypt one frame from the other side.
+    ///
+    /// # Errors
+    /// [`HiddenServiceError::Other`]: too short, unknown kind, malformed, or
+    /// failed authentication (tampered, wrong direction, wrong key).
+    pub fn open(&self, sealed: &[u8]) -> Result<OpenedFrame, HiddenServiceError> {
         if sealed.len() < HS_FRAME_HEADER_LEN + crate::crypto::SEAL_OVERHEAD {
             return Err(HiddenServiceError::Other(format!("session frame is {} bytes, too short", sealed.len())));
         }
         let kind = sealed[0];
-        if kind != HS_FRAME_DATA && kind != HS_FRAME_CLOSE {
-            return Err(HiddenServiceError::Other(format!("unknown session frame kind {kind}")));
-        }
         let seq = u64::from_be_bytes(sealed[1..HS_FRAME_HEADER_LEN].try_into().expect("8 bytes"));
-        let mut recv = self.recv.lock().unwrap();
         let aad = Self::frame_aad(self.recv_dir, kind, seq);
-        let plaintext =
-            recv.aead.open(&sealed[HS_FRAME_HEADER_LEN..], &aad).map_err(|e| HiddenServiceError::Other(format!("session frame failed authentication: {e}")))?;
-        // Authentic from here on: the claimed sequence number is real.
-        if recv.closed {
-            return Err(HiddenServiceError::SessionClosed("frame arrived after the peer closed the session".to_string()));
-        }
-        if seq < recv.expected_seq {
-            return Err(HiddenServiceError::SessionReplay(format!("frame {seq} was already received (expected {})", recv.expected_seq)));
-        }
-        if seq > recv.expected_seq {
-            return Err(HiddenServiceError::SessionGap(format!(
-                "frame {seq} arrived but {} was expected: a frame was dropped or reordered",
-                recv.expected_seq
-            )));
-        }
-        if kind == HS_FRAME_CLOSE {
-            if !plaintext.is_empty() {
-                return Err(HiddenServiceError::Other("close frame carried data".to_string()));
+        let plaintext = self
+            .recv
+            .lock()
+            .unwrap()
+            .open(&sealed[HS_FRAME_HEADER_LEN..], &aad)
+            .map_err(|e| HiddenServiceError::Other(format!("session frame failed authentication: {e}")))?;
+        match kind {
+            HS_FRAME_DATA => Ok(OpenedFrame::Data { seq, data: plaintext }),
+            HS_FRAME_CLOSE if plaintext.is_empty() => Ok(OpenedFrame::Close { seq }),
+            HS_FRAME_ACK => {
+                let bitmap = plaintext.try_into().map_err(|_| HiddenServiceError::Other("malformed acknowledgement".to_string()))?;
+                Ok(OpenedFrame::Ack { next: seq, bitmap: u128::from_be_bytes(bitmap) })
             }
-            recv.expected_seq += 1;
-            recv.closed = true;
-            return Ok(HsFrame::Close);
-        }
-        recv.expected_seq += 1;
-        Ok(HsFrame::Data(plaintext))
-    }
-
-    /// Open a data frame from the other side. A close frame is reported as
-    /// [`HiddenServiceError::SessionClosed`] (the peer finished cleanly);
-    /// use [`Self::open_frame`] to tell that apart from a failure.
-    ///
-    /// # Errors
-    /// See [`Self::open_frame`].
-    pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, HiddenServiceError> {
-        match self.open_frame(sealed)? {
-            HsFrame::Data(d) => Ok(d),
-            HsFrame::Close => Err(HiddenServiceError::SessionClosed("the peer closed the session".to_string())),
+            _ => Err(HiddenServiceError::Other(format!("unknown or malformed session frame of kind {kind}"))),
         }
     }
 }
@@ -2095,10 +2051,10 @@ mod tests {
         let service_session = HsSession::new(&key_c2s, &key_s2c, cookie, true).unwrap();
 
         let from_client = client_session.seal(b"hello service").unwrap();
-        assert_eq!(service_session.open(&from_client).unwrap(), b"hello service");
+        assert_eq!(data_of(&service_session, &from_client), b"hello service");
 
         let from_service = service_session.seal(b"hello client").unwrap();
-        assert_eq!(client_session.open(&from_service).unwrap(), b"hello client");
+        assert_eq!(data_of(&client_session, &from_service), b"hello client");
     }
 
     #[test]
@@ -2573,7 +2529,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // -- HsSession: sequenced, direction-bound frames ---------------------
+    // -- HsSession: numbered, direction-bound frames ----------------------
+    // Ordering, repeats and loss are tested with `crate::hstunnel`.
 
     fn session_pair() -> (HsSession, HsSession) {
         let (key_c2s, key_s2c) = derive_session_keys(&[7u8; 32], &[8u8; 32]);
@@ -2581,120 +2538,56 @@ mod tests {
         (HsSession::new(&key_c2s, &key_s2c, cookie, false).unwrap(), HsSession::new(&key_c2s, &key_s2c, cookie, true).unwrap())
     }
 
-    #[test]
-    fn hs_session_many_frames_in_order_both_directions() {
-        let (client, service) = session_pair();
-        for i in 0..50u8 {
-            let up = client.seal(&[i; 10]).unwrap();
-            assert_eq!(service.open(&up).unwrap(), vec![i; 10]);
-            let down = service.seal(&[i ^ 0xff; 3]).unwrap();
-            assert_eq!(client.open(&down).unwrap(), vec![i ^ 0xff; 3]);
+    fn data_of(session: &HsSession, sealed: &[u8]) -> Vec<u8> {
+        match session.open(sealed).unwrap() {
+            OpenedFrame::Data { data, .. } => data,
+            other => panic!("not a data frame: {other:?}"),
         }
     }
 
     #[test]
-    fn hs_session_rejects_a_replayed_frame_and_keeps_working() {
+    fn hs_session_numbers_data_and_close_frames_in_order() {
         let (client, service) = session_pair();
-        let f0 = client.seal(b"POST /transfer").unwrap();
-        let f1 = client.seal(b"next").unwrap();
-        assert_eq!(service.open(&f0).unwrap(), b"POST /transfer");
-        // a malicious rendezvous point re-sends the same frame: it is not delivered twice
-        assert!(matches!(service.open(&f0), Err(HiddenServiceError::SessionReplay(_))));
-        // the rejected replay changed nothing: the real next frame still opens
-        assert_eq!(service.open(&f1).unwrap(), b"next");
-        assert!(matches!(service.open(&f0), Err(HiddenServiceError::SessionReplay(_))));
-    }
-
-    #[test]
-    fn hs_session_rejects_reordered_frames_as_a_gap_then_accepts_the_right_order() {
-        let (client, service) = session_pair();
-        let f0 = client.seal(b"first").unwrap();
-        let f1 = client.seal(b"second").unwrap();
-        assert!(matches!(service.open(&f1), Err(HiddenServiceError::SessionGap(_))));
-        // nothing was consumed by the rejected frame
-        assert_eq!(service.open(&f0).unwrap(), b"first");
-        assert_eq!(service.open(&f1).unwrap(), b"second");
-    }
-
-    #[test]
-    fn hs_session_detects_a_dropped_frame() {
-        let (client, service) = session_pair();
-        let f0 = client.seal(b"a").unwrap();
-        let _dropped = client.seal(b"b").unwrap();
-        let f2 = client.seal(b"c").unwrap();
-        assert_eq!(service.open(&f0).unwrap(), b"a");
-        // frame 1 never arrives; frame 2 is authentic but ahead of expected
-        let err = service.open(&f2).unwrap_err();
-        assert!(matches!(err, HiddenServiceError::SessionGap(_)), "{err:?}");
-    }
-
-    #[test]
-    fn hs_session_close_is_authenticated_and_final() {
-        let (client, service) = session_pair();
-        let data = client.seal(b"last words").unwrap();
+        for i in 0..50u8 {
+            let up = client.seal(&[i; 10]).unwrap();
+            assert_eq!(service.open(&up).unwrap(), OpenedFrame::Data { seq: u64::from(i), data: vec![i; 10] });
+        }
+        // an acknowledgement takes no number of its own
+        let ack = client.seal_ack(3, 5).unwrap();
+        assert_eq!(service.open(&ack).unwrap(), OpenedFrame::Ack { next: 3, bitmap: 5 });
         let close = client.seal_close().unwrap();
-        assert!(!service.peer_closed());
-        assert_eq!(service.open_frame(&data).unwrap(), HsFrame::Data(b"last words".to_vec()));
-        assert!(!service.peer_closed(), "a tunnel that ended before the close frame was cut off");
-        assert_eq!(service.open_frame(&close).unwrap(), HsFrame::Close);
-        assert!(service.peer_closed());
-        // the closing side can send nothing more
+        assert_eq!(service.open(&close).unwrap(), OpenedFrame::Close { seq: 50 });
+        // the closing side can send no more data
         assert!(matches!(client.seal(b"too late"), Err(HiddenServiceError::SessionClosed(_))));
         assert!(matches!(client.seal_close(), Err(HiddenServiceError::SessionClosed(_))));
-    }
-
-    #[test]
-    fn hs_session_rejects_anything_after_the_peers_close() {
-        let (client, service) = session_pair();
-        // a second sender with the same keys stands in for an attacker who somehow holds a valid later frame
-        let (other_client, _) = session_pair();
-        let f0 = client.seal(b"x").unwrap();
-        let close = client.seal_close().unwrap();
-        other_client.seal(b"a").unwrap();
-        other_client.seal(b"b").unwrap();
-        let later = other_client.seal(b"c").unwrap(); // sequence 2
-        service.open(&f0).unwrap();
-        assert_eq!(service.open_frame(&close).unwrap(), HsFrame::Close);
-        let err = service.open(&later).unwrap_err();
-        assert!(matches!(err, HiddenServiceError::SessionClosed(_)), "{err:?}");
-        // open() reports a close frame as SessionClosed too
-        let (c2, s2) = session_pair();
-        assert!(matches!(s2.open(&c2.seal_close().unwrap()), Err(HiddenServiceError::SessionClosed(_))));
+        assert!(client.seal_ack(4, 0).is_ok(), "it still acknowledges what it receives");
     }
 
     #[test]
     fn hs_session_rejects_tampering_with_the_header_or_body() {
         let (client, service) = session_pair();
-        let good = client.seal(b"payload").unwrap();
-        // flip each header byte (kind, then the eight sequence bytes) and a body byte
-        for i in 0..good.len() {
-            let mut bad = good.clone();
-            bad[i] ^= 0x01;
-            assert!(service.open(&bad).is_err(), "tampering with byte {i} was accepted");
+        for good in [client.seal(b"payload").unwrap(), client.seal_ack(1, 2).unwrap()] {
+            // flip each header byte (kind, then the eight number bytes) and every body byte
+            for i in 0..good.len() {
+                let mut bad = good.clone();
+                bad[i] ^= 0x01;
+                assert!(service.open(&bad).is_err(), "tampering with byte {i} was accepted");
+            }
+            assert!(service.open(&good).is_ok());
         }
-        // and the untouched frame still opens afterwards
-        assert_eq!(service.open(&good).unwrap(), b"payload");
-    }
-
-    #[test]
-    fn hs_session_forged_high_sequence_cannot_force_a_fatal_gap() {
-        let (client, service) = session_pair();
-        let good = client.seal(b"payload").unwrap();
-        // someone without the key claims sequence 1000 on an otherwise valid-looking frame
-        let mut forged = good.clone();
-        forged[1..9].copy_from_slice(&1000u64.to_be_bytes());
-        let err = service.open(&forged).unwrap_err();
-        assert!(matches!(err, HiddenServiceError::Other(_)), "forgery must fail authentication, not look like a gap: {err:?}");
-        assert_eq!(service.open(&good).unwrap(), b"payload");
     }
 
     #[test]
     fn hs_session_rejects_a_frame_reflected_back_to_its_sender() {
-        let (client, service) = session_pair();
+        // With one key for both directions, only the associated data keeps a
+        // side's own frame from being accepted when reflected back to it.
+        let key = [9u8; 32];
+        let cookie = b"cookie-0123456789012345678901234";
+        let client = HsSession::new(&key, &key, cookie, false).unwrap();
+        let service = HsSession::new(&key, &key, cookie, true).unwrap();
         let from_client = client.seal(b"hello").unwrap();
+        assert_eq!(data_of(&service, &from_client), b"hello");
         assert!(client.open(&from_client).is_err());
-        let from_service = service.seal(b"hi").unwrap();
-        assert!(service.open(&from_service).is_err());
     }
 
     #[test]
@@ -2709,30 +2602,13 @@ mod tests {
     }
 
     #[test]
-    fn session_key_label_was_bumped_so_v2_and_v3_peers_cannot_interoperate() {
+    fn session_key_label_was_bumped_so_older_peers_cannot_interoperate() {
         let shared = [7u8; 32];
         let intro = [8u8; 32];
         let mut ikm = shared.to_vec();
         ikm.extend_from_slice(&intro);
-        let v2_c2s = hs_hkdf(&ikm, b"allium-hs-session-v2", b"client-to-service", 32);
-        let (v3_c2s, _) = derive_session_keys(&shared, &intro);
-        assert_ne!(v2_c2s.as_slice(), v3_c2s.as_slice());
-    }
-
-    #[test]
-    fn hs_session_direction_is_bound_into_every_frame() {
-        // With one key for both directions, only the associated data keeps a
-        // client's own frame from being accepted when reflected back to it.
-        let key = [9u8; 32];
-        let cookie = b"cookie-0123456789012345678901234";
-        let client = HsSession::new(&key, &key, cookie, false).unwrap();
-        let service = HsSession::new(&key, &key, cookie, true).unwrap();
-        let from_client = client.seal(b"hello").unwrap();
-        // delivered to the other side it opens...
-        assert_eq!(service.open(&from_client).unwrap(), b"hello");
-        // ...but reflected back to its own sender it must not
-        let from_client_2 = client.seal(b"again").unwrap();
-        let err = client.open(&from_client_2).unwrap_err();
-        assert!(matches!(err, HiddenServiceError::Other(_)), "{err:?}");
+        let v3_c2s = hs_hkdf(&ikm, b"allium-hs-session-v3", b"client-to-service", 32);
+        let (v4_c2s, _) = derive_session_keys(&shared, &intro);
+        assert_ne!(v3_c2s.as_slice(), v4_c2s.as_slice());
     }
 }

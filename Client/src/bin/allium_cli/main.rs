@@ -20,6 +20,7 @@ mod commands;
 mod dirclient;
 mod helpers;
 mod hsclient;
+mod hspipe;
 mod hsserver;
 mod owned_circuit;
 mod pool;

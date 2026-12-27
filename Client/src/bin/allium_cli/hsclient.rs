@@ -10,10 +10,12 @@
 //! that protocol changes in this port, only (as in every other command
 //! module) `asyncio`/coroutines become direct blocking calls.
 
+use crate::hspipe::HsPipe;
+use allium::hstunnel::Delivery;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::UdpSocket;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -24,11 +26,11 @@ use allium::dirwire::{decode_hs3_fetch_reply, encode_hs3_fetch_request};
 use allium::hsblind::{blind_public_key, open_descriptor, periods_to_try};
 use allium::hiddenservice::{
     decode_address, decode_rendezvous_handshake, derive_session_keys, load_or_create_client_auth_key,
-    rendezvous_auth_key, seal_introduce_with_secret, verify_rendezvous_mac, HiddenServiceDescriptor, HiddenServiceError, HsFrame,
+    rendezvous_auth_key, seal_introduce_with_secret, verify_rendezvous_mac, HiddenServiceDescriptor, HiddenServiceError,
     HsSession, IntroPoint,
 };
 use allium::hswire::{
-    decode_introduce_ack, decode_rendezvous_data, decode_rendezvous_joined, encode_introduce1, encode_rendezvous_data,
+    decode_introduce_ack, decode_rendezvous_data, decode_rendezvous_joined, encode_introduce1,
     encode_rendezvous_join, encode_rendezvous_request, fragment_message, fragment_mtu, HsReassembler,
 };
 use allium::osrand;
@@ -429,58 +431,28 @@ fn introduce_through_any<T>(
 /// [`allium::socksproxy::HiddenServiceConnection`] (the trait this
 /// implements).
 struct HsConnection {
-    circuit: OwnedCircuit,
-    session: HsSession,
-    reassembler: Mutex<HsReassembler>,
+    pipe: HsPipe,
 }
 
 impl HiddenServiceConnection for HsConnection {
     fn send(&self, data: &[u8]) -> io::Result<()> {
-        let sealed = self.session.seal(data).map_err(io::Error::other)?;
-        let message = encode_rendezvous_data(&sealed).map_err(io::Error::other)?;
-        hs_send_over_builder(&self.circuit, &message)
+        self.pipe.send(data)
     }
 
     fn receive(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
-        let mut reassembler = self.reassembler.lock().unwrap();
-        match hs_receive_message(&self.circuit, &mut reassembler, timeout.as_secs_f64()) {
-            Ok(message) => {
-                let sealed = decode_rendezvous_data(&message).map_err(io::Error::other)?;
-                match self.session.open_frame(&sealed) {
-                    Ok(HsFrame::Data(plaintext)) => Ok(Some(plaintext)),
-                    // The service finished cleanly: end the session.
-                    Ok(HsFrame::Close) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the service closed the session")),
-                    // A frame was lost or reordered, or data followed a close: the stream
-                    // can no longer be trusted, so this is fatal, not a hiccup.
-                    Err(HiddenServiceError::SessionGap(m)) | Err(HiddenServiceError::SessionClosed(m)) => {
-                        Err(io::Error::new(io::ErrorKind::InvalidData, m))
-                    }
-                    // A replayed, forged or garbled frame: dropped, nothing delivered; the
-                    // session carries on.
-                    Err(e) => Err(io::Error::other(e)),
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
-            Err(e) => Err(e),
+        match self.pipe.receive(timeout)? {
+            Some(Delivery::Data(plaintext)) => Ok(Some(plaintext)),
+            // The service finished cleanly: end the session.
+            Some(Delivery::Close) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the service closed the session")),
+            None => Ok(None),
         }
     }
 
     fn close(&self) {
         // Tell the service we are finished, authenticated, so it can tell a
-        // clean end from a tunnel that was cut off. Best effort: the circuit
-        // may already be gone.
-        if let Ok(sealed) = self.session.seal_close() {
-            if let Ok(message) = encode_rendezvous_data(&sealed) {
-                let _ = hs_send_over_builder(&self.circuit, &message);
-            }
-        }
-        // No explicit socket close: `OwnedCircuit` releases its socket when
-        // this connection (and every `Arc` clone of it) is dropped, and
-        // every blocking read here already bounds itself to a short
-        // timeout (see `hs_receive_message`) rather than ever blocking
-        // indefinitely -- so there is no pending call for an eager close to
-        // need to interrupt, unlike Python's `self._sock.close()`, whose
-        // job is exactly that interruption on a socket with no such bound.
+        // clean end from a tunnel that was cut off. The pipe keeps resending
+        // until that is acknowledged.
+        self.pipe.close();
     }
 }
 
@@ -659,7 +631,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     let session = HsSession::new(&key_c2s, &key_s2c, &cookie, false).map_err(|e| CliExit::error(format!("client: {e}")))?;
     say("client: session established -- end-to-end encrypted with the service, authenticated, and opaque even to the rendezvous point\n");
 
-    Ok(Arc::new(HsConnection { circuit: owned, session, reassembler: Mutex::new(reassembler) }))
+    Ok(Arc::new(HsConnection { pipe: HsPipe::start(owned, session, reassembler) }))
 }
 
 /// Whether an HTTP/1.1 response buffer looks fully received: a real web
@@ -727,6 +699,7 @@ fn run_fetch_onion_body(connection: &Arc<dyn HiddenServiceConnection>, args: &Ar
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use super::*;
     use allium::directory::{CreateOptions, DirectoryOptions, EXT_REACHABILITY};
     use ed25519_dalek::SigningKey;

@@ -411,10 +411,15 @@ pub fn fragment_message(message: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>, Frag
     Ok(fragments.iter().map(encode_fragment).collect())
 }
 
+/// Fragment size for messages a relay sends back to a client or service: the
+/// most that fits a cell on the longest (four-hop) circuit. A hidden-service
+/// data frame therefore stays in one cell.
+const DEFAULT_MTU: usize = 850;
+
 /// [`fragment_message`] with the default 256-byte mtu, matching Python's
 /// `mtu: int = 256` default argument.
 pub fn fragment_message_default(message: &[u8]) -> Vec<Vec<u8>> {
-    fragment_message(message, 256).expect("default mtu is always valid")
+    fragment_message(message, DEFAULT_MTU).expect("default mtu is always valid")
 }
 
 /// Reassembles a *sequence* of hidden-service messages from Fragment cells.

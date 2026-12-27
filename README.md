@@ -75,7 +75,7 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 
 ## Current limits
 
-- **Hidden services are slow and fragile.** Throughput is in the tens of KB/s, and lost data is not resent, so one lost cell breaks the connection.
+- **Hidden services are slow, and connecting often fails on a lossy network.** Lost data is resent, but the steps that set up a connection are not retried one by one.
 - **Not everything is post-quantum.** The hop to the directory authority is always classical, including for hidden-service descriptor lookups and publishes.
 - **No proof of work** on hidden-service publishes or introductions.
 - **Upgrade relays and the authority together with the client** to get the behaviour described here. A relay running older code publishes no ML-KEM key.

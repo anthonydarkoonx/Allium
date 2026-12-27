@@ -17,6 +17,7 @@ pub mod fragment;
 pub mod handshake;
 pub mod hiddenservice;
 pub mod hsblind;
+pub mod hstunnel;
 pub mod hswire;
 pub mod layer;
 pub mod mlkem;

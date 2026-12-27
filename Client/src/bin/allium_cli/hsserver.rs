@@ -17,6 +17,8 @@
 //! `run_service`'s `finally` block, which only tears down the long-lived
 //! intro circuits and the publish loop).
 
+use crate::hspipe::HsPipe;
+use allium::hstunnel::Delivery;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -30,11 +32,11 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use allium::circuit::Addr;
 use allium::directory::{Directory, RelayDescriptor, ROLE_EXIT};
 use allium::hiddenservice::{
-    derive_session_keys, encode_rendezvous_handshake, rendezvous_auth_key, rendezvous_mac, HiddenServiceDescriptor, HiddenServiceError,
-    HsFrame, HsSession, IntroPoint, ServiceIdentity,
+    derive_session_keys, encode_rendezvous_handshake, rendezvous_auth_key, rendezvous_mac, HiddenServiceDescriptor,
+    HsSession, IntroPoint, ServiceIdentity,
 };
 use allium::hswire::{
-    decode_establish_intro_reply, decode_introduce2, decode_rendezvous_data, decode_rendezvous_joined,
+    decode_establish_intro_reply, decode_introduce2, decode_rendezvous_joined,
     decode_rendezvous_request, encode_establish_intro, encode_rendezvous_data, encode_rendezvous_join,
     establish_intro_signing_payload, HsReassembler, HS_MAGIC, INTRODUCE2,
 };
@@ -651,16 +653,13 @@ fn keep_intro_point(
 /// `stop` instead of blocking forever on a connection with no new data --
 /// the Python original relies on `task.cancel()` for the same effect,
 /// which a real OS thread has no equivalent of.
-/// `send` is the tunnel-side sink for a sealed, wire-encoded chunk --
-/// `hs_send_over_builder` bound to a live circuit at the real call site in
-/// [`serve_rendezvous`], or (in tests) a fake that just records what it was
-/// given, exactly mirroring how the Python original's
-/// `test_hs_forwarding.py` monkeypatches `_hs_send_over_builder` to isolate
-/// this function's own sealing/ordering/EOF logic from a real circuit.
+/// `send` and `finish` are the tunnel side: [`HsPipe::send`] and
+/// [`HsPipe::close`] at the real call site in [`serve_rendezvous`], fakes in
+/// tests.
 fn forward_tcp_to_session(
     mut reader: TcpStream,
-    session: Arc<HsSession>,
     mut send: impl FnMut(&[u8]) -> std::io::Result<()>,
+    finish: impl FnOnce(),
     stop: Arc<AtomicBool>,
 ) {
     let _ = reader.set_read_timeout(Some(Duration::from_millis(500)));
@@ -673,30 +672,12 @@ fn forward_tcp_to_session(
             Ok(0) => {
                 // The local server finished its response: say so with an
                 // authenticated close, so the client can tell a clean end
-                // from a tunnel that was cut off. Best effort.
-                if let Ok(sealed) = session.seal_close() {
-                    if let Ok(message) = encode_rendezvous_data(&sealed) {
-                        let _ = send(&message);
-                    }
-                }
+                // from a tunnel that was cut off.
+                finish();
                 break;
             }
             Ok(n) => {
-                let sealed = match session.seal(&buf[..n]) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        say(&format!("service: local connection -> tunnel forwarding stopped: {e}"));
-                        break;
-                    }
-                };
-                let message = match encode_rendezvous_data(&sealed) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        say(&format!("service: local connection -> tunnel forwarding stopped: {e}"));
-                        break;
-                    }
-                };
-                if let Err(e) = send(&message) {
+                if let Err(e) = send(&buf[..n]) {
                     say(&format!("service: local connection -> tunnel forwarding stopped: {e}"));
                     break;
                 }
@@ -711,62 +692,38 @@ fn forward_tcp_to_session(
     stop.store(true, Ordering::SeqCst);
 }
 
-/// Read RENDEZVOUS_DATA messages off the tunnel, unseal them, and write the
-/// plaintext to the local web server, until the tunnel closes/errors or
-/// `stop` is set by the other direction.
+/// Write what arrives from the tunnel to the local web server, until the
+/// tunnel closes or fails or `stop` is set by the other direction.
 ///
-/// `receive` is the tunnel-side source of one already-reassembled message
-/// (`Err` means "nothing arrived within this pass's deadline", not
-/// necessarily the end of the tunnel) -- `hs_receive_message` bound to a
-/// live circuit and a persistent [`HsReassembler`] at the real call site,
-/// or (in tests) a fake queue, mirroring the Python original's
-/// `test_hs_forwarding.py` monkeypatching `_hs_receive_message` for the
-/// same reason given on [`forward_tcp_to_session`].
+/// `receive` is [`HsPipe::receive`] at the real call site: `Ok(None)` means
+/// nothing arrived in time, an error means the tunnel is gone.
 fn forward_session_to_tcp(
     mut writer: TcpStream,
-    session: Arc<HsSession>,
-    mut receive: impl FnMut(f64) -> std::io::Result<Vec<u8>>,
-    timeout: f64,
+    mut receive: impl FnMut(Duration) -> std::io::Result<Option<Delivery>>,
+    timeout: Duration,
     stop: Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let message = match receive(timeout) {
-            Ok(m) => m,
-            // Nothing arrived within this pass's deadline -- not
-            // necessarily the end of the tunnel, just idle; loop back to
-            // re-check `stop`.
-            Err(_) => continue,
-        };
-        let sealed = match decode_rendezvous_data(&message) {
-            Ok(s) => s,
-            Err(e) => {
-                say(&format!("service: session decrypt failed: {e}"));
-                break;
+        match receive(timeout) {
+            Ok(Some(Delivery::Data(plaintext))) => {
+                if let Err(e) = writer.write_all(&plaintext) {
+                    say(&format!("service: tunnel -> local connection forwarding stopped: {e}"));
+                    break;
+                }
             }
-        };
-        let plaintext = match session.open_frame(&sealed) {
-            Ok(HsFrame::Data(p)) => p,
             // The client finished cleanly: end its request body and stop.
-            Ok(HsFrame::Close) => {
+            Ok(Some(Delivery::Close)) => {
                 let _ = writer.shutdown(std::net::Shutdown::Write);
                 break;
             }
-            // An authentic frame we already have: dropped, nothing delivered twice.
-            Err(HiddenServiceError::SessionReplay(m)) => {
-                say(&format!("service: ignoring a replayed session frame: {m}"));
-                continue;
-            }
+            Ok(None) => continue,
             Err(e) => {
-                say(&format!("service: session decrypt failed: {e}"));
+                say(&format!("service: tunnel -> local connection forwarding stopped: {e}"));
                 break;
             }
-        };
-        if let Err(e) = writer.write_all(&plaintext) {
-            say(&format!("service: tunnel -> local connection forwarding stopped: {e}"));
-            break;
         }
     }
     stop.store(true, Ordering::SeqCst);
@@ -1109,31 +1066,17 @@ fn serve_rendezvous(
     let writer = local_stream;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let circuit = Arc::new(owned);
-    let session = Arc::new(session);
+    let pipe = Arc::new(HsPipe::start(owned, session, HsReassembler::new(64)));
 
     let to_session = {
-        let circuit = Arc::clone(&circuit);
-        let session = Arc::clone(&session);
+        let (sender, closer) = (Arc::clone(&pipe), Arc::clone(&pipe));
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            forward_tcp_to_session(reader, session, move |message| hs_send_over_builder(&circuit, message), stop)
-        })
+        std::thread::spawn(move || forward_tcp_to_session(reader, move |data| sender.send(data), move || closer.close(), stop))
     };
     let to_local = {
-        let circuit = Arc::clone(&circuit);
-        let session = Arc::clone(&session);
+        let pipe = Arc::clone(&pipe);
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let mut reassembler = HsReassembler::new(64);
-            forward_session_to_tcp(
-                writer,
-                session,
-                move |timeout| hs_receive_message(&circuit, &mut reassembler, timeout),
-                2.0,
-                stop,
-            )
-        })
+        std::thread::spawn(move || forward_session_to_tcp(writer, move |timeout| pipe.receive(timeout), Duration::from_secs(2), stop))
     };
     // Either direction finishing (local server closed the connection, the
     // tunnel errored out, ...) means this rendezvous is over: each
@@ -1488,276 +1431,70 @@ mod tests {
         let _ = std::fs::remove_file(&blocker);
     }
 
-    fn fresh_sessions() -> (HsSession, HsSession) {
-        let secret = allium::osrand::bytes(32);
-        let intro_secret = allium::osrand::bytes(32);
-        let (key_c2s, key_s2c) = derive_session_keys(&secret, &intro_secret);
-        let cookie = allium::osrand::bytes(32);
-        let service = HsSession::new(&key_c2s, &key_s2c, &cookie, true).unwrap();
-        let client = HsSession::new(&key_c2s, &key_s2c, &cookie, false).unwrap();
-        (service, client)
-    }
-
-    #[test]
-    fn forward_tcp_to_session_reads_until_eof_and_seals_each_chunk_in_order() {
+    /// What `forward_tcp_to_session` sent for a local server that wrote
+    /// `chunks` and closed, and whether it said it finished cleanly.
+    fn run_tcp_to_session(chunks: &'static [&'static [u8]]) -> (Vec<u8>, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut sock, _peer) = listener.accept().unwrap();
-            sock.write_all(b"chunk-one-").unwrap();
-            sock.write_all(b"chunk-two").unwrap();
-            // Dropping `sock` here half-closes the connection, so the
-            // reader below sees a clean EOF once it has both chunks.
+            for chunk in chunks {
+                sock.write_all(chunk).unwrap();
+            }
         });
         let reader = TcpStream::connect(addr).unwrap();
         server.join().unwrap();
-
-        let (service_session, client_session) = fresh_sessions();
-        let sealed_messages: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let capture = sealed_messages.clone();
+        let mut sent = Vec::new();
+        let mut finished = false;
         let stop = Arc::new(AtomicBool::new(false));
-
         forward_tcp_to_session(
             reader,
-            Arc::new(service_session),
-            move |message: &[u8]| {
-                capture.lock().unwrap().push(message.to_vec());
+            |data| {
+                sent.extend_from_slice(data);
                 Ok(())
             },
+            || finished = true,
             stop.clone(),
         );
-
         assert!(stop.load(Ordering::SeqCst));
-        let sealed = sealed_messages.lock().unwrap();
-        assert!(!sealed.is_empty(), "expected at least one sealed chunk");
-
-        // Each captured message is a RENDEZVOUS_DATA-wrapped, sealed chunk
-        // -- decrypting all of them and concatenating must reproduce
-        // exactly what the local peer wrote, in order, regardless of how
-        // TCP happened to chunk the bytes.
-        //
-        // The very last message must be the authenticated close, and
-        // nothing may follow it.
-        let mut plaintext = Vec::new();
-        let (last, data_messages) = sealed.split_last().unwrap();
-        for message in data_messages {
-            let payload = decode_rendezvous_data(message).unwrap();
-            plaintext.extend(client_session.open(&payload).unwrap());
-        }
-        assert_eq!(plaintext, b"chunk-one-chunk-two");
-        let close = decode_rendezvous_data(last).unwrap();
-        assert_eq!(client_session.open_frame(&close).unwrap(), HsFrame::Close);
-        assert!(client_session.peer_closed());
+        (sent, finished)
     }
 
     #[test]
-    fn forward_tcp_to_session_empty_read_sends_only_an_authenticated_close() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (sock, _peer) = listener.accept().unwrap();
-            drop(sock); // closes immediately: zero bytes, then EOF
-        });
-        let reader = TcpStream::connect(addr).unwrap();
-        server.join().unwrap();
-
-        let (service_session, client_session) = fresh_sessions();
-        let sealed_messages: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let capture = sealed_messages.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        forward_tcp_to_session(
-            reader,
-            Arc::new(service_session),
-            move |message: &[u8]| {
-                capture.lock().unwrap().push(message.to_vec());
-                Ok(())
-            },
-            stop.clone(),
-        );
-
-        assert!(stop.load(Ordering::SeqCst));
-        // no data was sealed; the only thing sent is the authenticated close
-        let sent = sealed_messages.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        let close = decode_rendezvous_data(&sent[0]).unwrap();
-        assert_eq!(client_session.open_frame(&close).unwrap(), HsFrame::Close);
+    fn forward_tcp_to_session_sends_everything_until_eof_then_finishes() {
+        assert_eq!(run_tcp_to_session(&[b"chunk-one-", b"chunk-two"]), (b"chunk-one-chunk-two".to_vec(), true));
+        assert_eq!(run_tcp_to_session(&[]), (Vec::new(), true));
     }
 
-    #[test]
-    fn forward_session_to_tcp_decrypts_and_writes_to_local_connection_in_order() {
-        let (service_session, client_session) = fresh_sessions();
-        let expected = b"GET / HTTP/1.1\r\nHost: x.allium\r\n\r\n".to_vec();
-        let msg1 = encode_rendezvous_data(&client_session.seal(b"GET / HTTP/1.1\r\n").unwrap()).unwrap();
-        let msg2 = encode_rendezvous_data(&client_session.seal(b"Host: x.allium\r\n\r\n").unwrap()).unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let expected_len = expected.len();
-        let server = thread::spawn(move || {
-            let (mut sock, _peer) = listener.accept().unwrap();
-            let mut received = Vec::new();
-            let mut buf = [0u8; 4096];
-            while received.len() < expected_len {
-                let n = sock.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                received.extend_from_slice(&buf[..n]);
-            }
-            received
-        });
-
-        let writer = TcpStream::connect(addr).unwrap();
-
-        let mut queue = vec![msg1, msg2];
-        let receive = move |_timeout: f64| -> std::io::Result<Vec<u8>> {
-            if !queue.is_empty() {
-                Ok(queue.remove(0))
-            } else {
-                // Give the server thread a moment to receive and return
-                // before this is called again, mirroring the Python fake's
-                // "give the event loop a chance to run" sleep.
-                thread::sleep(Duration::from_millis(5));
-                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "no more fake messages"))
-            }
-        };
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_for_loop = stop.clone();
-        let handle = thread::spawn(move || {
-            forward_session_to_tcp(writer, Arc::new(service_session), receive, 0.01, stop_for_loop);
-        });
-
-        let received = server.join().unwrap();
-        stop.store(true, Ordering::SeqCst);
-        handle.join().unwrap();
-
-        assert_eq!(received, expected);
-    }
-
-    #[test]
-    fn forward_session_to_tcp_decrypt_failure_stops_the_loop() {
-        let (service_session, _client_session) = fresh_sessions();
-        // Sealed under a completely different session -- service_session
-        // must fail to open it.
-        let (_other_service, other_client) = fresh_sessions();
-        let bad_message = encode_rendezvous_data(&other_client.seal(b"not for you").unwrap()).unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut sock, _peer) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_millis(500))).ok();
-            let mut buf = [0u8; 4096];
-            match sock.read(&mut buf) {
-                Ok(n) => buf[..n].to_vec(),
-                Err(_) => Vec::new(),
-            }
-        });
-        let writer = TcpStream::connect(addr).unwrap();
-
-        let mut queue = vec![bad_message];
-        let receive = move |_timeout: f64| -> std::io::Result<Vec<u8>> {
-            if !queue.is_empty() {
-                Ok(queue.remove(0))
-            } else {
-                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "empty"))
-            }
-        };
-
-        let stop = Arc::new(AtomicBool::new(false));
-        forward_session_to_tcp(writer, Arc::new(service_session), receive, 0.01, stop.clone());
-        assert!(stop.load(Ordering::SeqCst));
-
-        let received = server.join().unwrap();
-        assert!(received.is_empty());
-    }
-
-    /// Run `forward_session_to_tcp` over `messages`, returning what the local
-    /// server received (until it saw EOF) and the session, to inspect afterwards.
-    fn run_session_to_tcp(messages: Vec<Vec<u8>>, service_session: HsSession) -> (Vec<u8>, Arc<HsSession>) {
+    /// Run `forward_session_to_tcp` over `items`, then a tunnel failure, and
+    /// return what the local server received until it saw EOF.
+    fn run_session_to_tcp(items: Vec<Delivery>) -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut sock, _peer) = listener.accept().unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
             let mut received = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match sock.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => received.extend_from_slice(&buf[..n]),
-                }
-            }
+            sock.read_to_end(&mut received).unwrap();
             received
         });
         let writer = TcpStream::connect(addr).unwrap();
-        let mut queue = messages;
-        let receive = move |_timeout: f64| -> std::io::Result<Vec<u8>> {
-            if !queue.is_empty() {
-                Ok(queue.remove(0))
-            } else {
-                thread::sleep(Duration::from_millis(5));
-                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "no more fake messages"))
-            }
+        let mut queue = items.into_iter();
+        let receive = move |_timeout: Duration| match queue.next() {
+            Some(item) => Ok(Some(item)),
+            None => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "tunnel gone")),
         };
-        let session = Arc::new(service_session);
         let stop = Arc::new(AtomicBool::new(false));
-        // a watchdog so a regression that hangs the loop fails instead of stalling the suite
-        let watchdog_stop = stop.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(4));
-            watchdog_stop.store(true, Ordering::SeqCst);
-        });
-        let for_loop = session.clone();
-        let stop_for_loop = stop.clone();
-        let handle = thread::spawn(move || forward_session_to_tcp(writer, for_loop, receive, 0.01, stop_for_loop));
-        let received = server.join().unwrap();
-        handle.join().unwrap();
-        (received, session)
-    }
-
-    fn data_message(client: &HsSession, bytes: &[u8]) -> Vec<u8> {
-        encode_rendezvous_data(&client.seal(bytes).unwrap()).unwrap()
+        forward_session_to_tcp(writer, receive, Duration::from_millis(10), stop.clone());
+        assert!(stop.load(Ordering::SeqCst));
+        server.join().unwrap()
     }
 
     #[test]
-    fn forward_session_to_tcp_delivers_a_replayed_frame_only_once_and_ends_on_close() {
-        let (service_session, client_session) = fresh_sessions();
-        let m0 = data_message(&client_session, b"POST /transfer ");
-        let m1 = data_message(&client_session, b"amount=1");
-        let close = encode_rendezvous_data(&client_session.seal_close().unwrap()).unwrap();
-        // a malicious rendezvous point replays the first frame mid-stream
-        let (received, session) = run_session_to_tcp(vec![m0.clone(), m0, m1, close], service_session);
-        assert_eq!(received, b"POST /transfer amount=1", "the replayed request must not reach the local server twice");
-        assert!(session.peer_closed(), "the authenticated close was seen");
-    }
-
-    #[test]
-    fn forward_session_to_tcp_stops_when_a_frame_is_missing() {
-        let (service_session, client_session) = fresh_sessions();
-        let m0 = data_message(&client_session, b"part one ");
-        let _lost = data_message(&client_session, b"part two ");
-        let m2 = data_message(&client_session, b"part three");
-        let (received, session) = run_session_to_tcp(vec![m0, m2], service_session);
-        assert_eq!(received, b"part one ", "data after a hole in the stream must not be delivered");
-        assert!(!session.peer_closed());
-    }
-
-    #[test]
-    fn forward_session_to_tcp_does_not_deliver_frames_after_a_close() {
-        let (service_session, client_session) = fresh_sessions();
-        let (attacker_view, _) = fresh_sessions();
-        let m0 = data_message(&client_session, b"done");
-        let close = encode_rendezvous_data(&client_session.seal_close().unwrap()).unwrap();
-        // frames that could only be injected after the close (sequence 2)
-        attacker_view.seal(b"x").unwrap();
-        attacker_view.seal(b"y").unwrap();
-        let injected = data_message(&attacker_view, b"INJECTED");
-        let (received, session) = run_session_to_tcp(vec![m0, close, injected], service_session);
-        assert_eq!(received, b"done");
-        assert!(session.peer_closed());
+    fn forward_session_to_tcp_writes_in_order_and_ends_on_close_or_failure() {
+        let data = |bytes: &[u8]| Delivery::Data(bytes.to_vec());
+        assert_eq!(run_session_to_tcp(vec![data(b"part one "), data(b"part two"), Delivery::Close, data(b"INJECTED")]), b"part one part two");
+        assert_eq!(run_session_to_tcp(vec![data(b"cut off")]), b"cut off");
     }
 
     // -- rendezvous slots: total cap, per-relay share, release on every path --
