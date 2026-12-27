@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use allium::handshake::resend_until_answered;
-use allium::circuit::{Addr, CircuitBuilder, EncryptOptions};
+use allium::circuit::{EncryptOptions, jitter_delay};
 use allium::directory::{Directory, RelayDescriptor, ROLE_EXIT};
 use allium::dirwire::{decode_hs3_fetch_reply, encode_hs3_fetch_request};
 use allium::hsblind::{blind_public_key, open_descriptor, periods_to_try};
@@ -81,21 +81,25 @@ fn authority_trusted_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
     }
 }
 
-fn hs_send_on_builder(builder: &mut CircuitBuilder<'_>, final_addr: Addr, message: &[u8]) -> io::Result<()> {
-    let mtu = fragment_mtu(builder.hop_count()).map_err(|e| io::Error::other(e.to_string()))?;
+/// Send `message`, each cell after the circuit's random delay. The delay is
+/// slept with the circuit unlocked, because reading it takes the same lock.
+///
+/// Messages of two threads can interleave between cells, so only one-cell
+/// messages may be sent from more than one thread.
+pub(crate) fn hs_send_over_builder(circuit: &OwnedCircuit, message: &[u8]) -> io::Result<()> {
+    let (final_addr, mtu, jitter) = {
+        let b = circuit.lock();
+        let final_addr = b.addrs.last().cloned().expect("a live hidden-service circuit always has at least one hop");
+        (final_addr, fragment_mtu(b.hop_count()).map_err(|e| io::Error::other(e.to_string()))?, b.send_jitter)
+    };
     for wire_bytes in fragment_message(message, mtu) {
-        builder.send(&wire_bytes, final_addr.clone(), EncryptOptions::default()).map_err(|e| io::Error::other(e.to_string()))?;
+        std::thread::sleep(Duration::from_secs_f64(jitter_delay(jitter)));
+        circuit
+            .lock()
+            .send_unjittered(&wire_bytes, final_addr.clone(), EncryptOptions::default())
+            .map_err(|e| io::Error::other(e.to_string()))?;
     }
     Ok(())
-}
-
-pub(crate) fn hs_send_over_builder(circuit: &OwnedCircuit, message: &[u8]) -> io::Result<()> {
-    let final_addr = {
-        let b = circuit.lock();
-        b.addrs.last().cloned().expect("a live hidden-service circuit always has at least one hop")
-    };
-    let mut b = circuit.lock();
-    hs_send_on_builder(&mut b, final_addr, message)
 }
 
 fn no_reply() -> io::Error {

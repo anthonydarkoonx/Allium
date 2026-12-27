@@ -6,7 +6,10 @@
 //! acknowledges it. Relays see only opaque `RENDEZVOUS_DATA` messages.
 //!
 //! [`Tunnel`] has no socket, thread or clock of its own: the caller passes
-//! the time in and transmits whatever messages come back.
+//! the time in, transmits whatever messages come back, and then asks
+//! [`Tunnel::take_ack`] for an acknowledgement. An acknowledgement is built
+//! only when it is about to be sent, so one covers everything that arrived
+//! since the last, however slowly they can be sent.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -72,6 +75,7 @@ pub struct Tunnel {
     peer_closed: bool,
     unacknowledged: u32,
     ack_at: Option<Instant>,
+    ack_due: bool,
 }
 
 impl Tunnel {
@@ -93,6 +97,7 @@ impl Tunnel {
             peer_closed: false,
             unacknowledged: 0,
             ack_at: None,
+            ack_due: false,
         }
     }
 
@@ -150,7 +155,12 @@ impl Tunnel {
         self.track(sealed, now).map(Some)
     }
 
-    fn ack_message(&mut self) -> Option<Vec<u8>> {
+    /// The acknowledgement to transmit, if one is due. It describes what has
+    /// arrived by now.
+    pub fn take_ack(&mut self) -> Option<Vec<u8>> {
+        if !std::mem::take(&mut self.ack_due) {
+            return None;
+        }
         self.unacknowledged = 0;
         self.ack_at = None;
         let mut bitmap = 0u128;
@@ -164,7 +174,7 @@ impl Tunnel {
     }
 
     /// Handle one received `RENDEZVOUS_DATA` message and return what to
-    /// transmit in reply. Anything forged or malformed is dropped.
+    /// retransmit because of it. Anything forged or malformed is dropped.
     pub fn on_message(&mut self, message: &[u8], now: Instant) -> Vec<Vec<u8>> {
         let Ok(sealed) = decode_rendezvous_data(message) else { return Vec::new() };
         let Ok(frame) = self.session.open(&sealed) else { return Vec::new() };
@@ -182,10 +192,10 @@ impl Tunnel {
         self.heard
     }
 
-    /// An acknowledgement to send without waiting for data: it tells the peer that
-    /// this side has the session.
-    pub fn greeting(&mut self) -> Option<Vec<u8>> {
-        self.ack_message()
+    /// Make an acknowledgement due without waiting for data: it tells the peer
+    /// that this side has the session.
+    pub fn greet(&mut self) {
+        self.ack_due = true;
     }
 
     fn on_frame(&mut self, seq: u64, delivery: Delivery, now: Instant) -> Vec<Vec<u8>> {
@@ -200,9 +210,10 @@ impl Tunnel {
         }
         self.unacknowledged += 1;
         if duplicate || !self.held.is_empty() || self.unacknowledged >= ACK_EVERY {
-            return self.ack_message().into_iter().collect();
+            self.ack_due = true;
+        } else {
+            self.ack_at.get_or_insert(now + ACK_DELAY);
         }
-        self.ack_at.get_or_insert(now + ACK_DELAY);
         Vec::new()
     }
 
@@ -218,14 +229,14 @@ impl Tunnel {
         }
     }
 
-    /// The next item for the application, and an acknowledgement to transmit
-    /// if taking it let held frames through.
-    pub fn take(&mut self) -> Option<(Delivery, Option<Vec<u8>>)> {
+    /// The next item for the application. Taking it may let held frames
+    /// through, which makes an acknowledgement due.
+    pub fn take(&mut self) -> Option<Delivery> {
         let item = self.ready.pop_front()?;
         let before = self.expected;
         self.deliver();
-        let ack = if self.expected != before { self.ack_message() } else { None };
-        Some((item, ack))
+        self.ack_due |= self.expected != before;
+        Some(item)
     }
 
     fn on_ack(&mut self, next: u64, bitmap: u128, now: Instant) -> Vec<Vec<u8>> {
@@ -298,7 +309,8 @@ impl Tunnel {
     pub fn on_timer(&mut self, now: Instant) -> Result<Vec<Vec<u8>>, HiddenServiceError> {
         let mut out = Vec::new();
         if self.ack_at.is_some_and(|at| now >= at) {
-            out.extend(self.ack_message());
+            self.ack_at = None;
+            self.ack_due = true;
         }
         if self.unacked.is_empty() {
             return Ok(out);
@@ -384,13 +396,13 @@ mod tests {
                     out.extend(ends[i].send_close(now).unwrap().map(|m| (1 - i, m)));
                 }
                 out.extend(ends[i].on_timer(now).unwrap().into_iter().map(|m| (1 - i, m)));
-                while let Some((item, ack)) = ends[i].take() {
+                while let Some(item) = ends[i].take() {
                     match item {
                         Delivery::Data(d) => got[i].extend(d),
                         Delivery::Close => closed[i] = true,
                     }
-                    out.extend(ack.map(|m| (1 - i, m)));
                 }
+                out.extend(ends[i].take_ack().map(|m| (1 - i, m)));
             }
             let due: Vec<_> = {
                 let (due, later) = wire.drain(..).partition(|(at, _, _)| *at <= now);
@@ -399,6 +411,7 @@ mod tests {
             };
             for (_, to, message) in due {
                 out.extend(ends[to].on_message(&message, now).into_iter().map(|m| (1 - to, m)));
+                out.extend(ends[to].take_ack().map(|m| (1 - to, m)));
             }
             for (to, message) in out {
                 if rng.below(100) < loss {
@@ -448,8 +461,8 @@ mod tests {
         assert!(service.take().is_none());
         service.on_message(&first, now);
         service.on_message(&first, now);
-        assert_eq!(service.take().unwrap().0, Delivery::Data(b"one".to_vec()));
-        assert_eq!(service.take().unwrap().0, Delivery::Data(b"two".to_vec()));
+        assert_eq!(service.take().unwrap(), Delivery::Data(b"one".to_vec()));
+        assert_eq!(service.take().unwrap(), Delivery::Data(b"two".to_vec()));
         assert!(service.take().is_none());
     }
 
@@ -484,14 +497,10 @@ mod tests {
             if client.can_send() && sent < 1000 {
                 let message = client.send_data(&[1], now).unwrap();
                 sent += 1;
-                for reply in service.on_message(&message, now) {
-                    client.on_message(&reply, now);
-                }
+                service.on_message(&message, now);
             }
             for message in client.on_timer(now).unwrap() {
-                for reply in service.on_message(&message, now) {
-                    client.on_message(&reply, now);
-                }
+                service.on_message(&message, now);
             }
             for message in service.on_timer(now).unwrap() {
                 client.on_message(&message, now);
@@ -500,15 +509,29 @@ mod tests {
                 assert!(sent <= MAX_READY + WINDOW as usize, "unread data is bounded, sent {sent}");
             }
             if round > 10_000 {
-                while let Some((_, ack)) = service.take() {
+                while service.take().is_some() {
                     taken += 1;
-                    if let Some(ack) = ack {
-                        client.on_message(&ack, now);
-                    }
                 }
+            }
+            if let Some(ack) = service.take_ack() {
+                client.on_message(&ack, now);
             }
             now += Duration::from_millis(20);
         }
         assert_eq!(taken, 1000);
+    }
+
+    #[test]
+    fn test_one_acknowledgement_covers_everything_that_arrived_before_it_was_sent() {
+        let now = Instant::now();
+        let (mut client, mut service) = pair(now);
+        for _ in 0..4 {
+            let message = client.send_data(b"x", now).unwrap();
+            assert!(service.on_message(&message, now).is_empty());
+        }
+        let ack = service.take_ack().expect("an acknowledgement is due");
+        assert!(service.take_ack().is_none(), "only one, not one for every second frame");
+        client.on_message(&ack, now);
+        assert!(client.all_acknowledged());
     }
 }
