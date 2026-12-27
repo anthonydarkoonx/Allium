@@ -987,6 +987,9 @@ pub struct RelayNode {
     /// and the one-attempt-per-circuit latch, both of which apply
     /// unconditionally either way.
     known_relay_addrs: Option<HashSet<Addr>>,
+    /// Set when an EXTEND named an address the list above does not have, which may
+    /// only mean the list is old. Taken by whoever refreshes it.
+    directory_wanted: bool,
     /// See `RelayNodeOptions::require_known_relay_addrs`.
     require_known_relay_addrs: bool,
     /// See `RelayNodeOptions::private_outbound_socket`.
@@ -1136,6 +1139,7 @@ impl RelayNode {
             extend_timeout,
             allow_private_extend,
             known_relay_addrs: None,
+            directory_wanted: false,
             require_known_relay_addrs,
             private_outbound_socket,
             out_sock: None,
@@ -1189,6 +1193,12 @@ impl RelayNode {
     /// to turn the check back off) disables the check.
     pub fn set_known_relay_addrs(&mut self, addrs: Option<HashSet<Addr>>) {
         self.known_relay_addrs = addrs;
+    }
+
+    /// Whether an EXTEND has been refused for want of its target in the directory
+    /// since this was last asked. A caller that keeps the list should fetch it again.
+    pub fn take_directory_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.directory_wanted)
     }
 
     // -- circuit lifecycle ----------------------------------------------------
@@ -1708,10 +1718,13 @@ impl RelayNode {
             // first fetch hasn't landed yet, or the periodic refresher
             // task died -- fails closed instead of silently accepting any
             // non-private target.
+            // A target missing from the list is refused without latching
+            // `extend_failed`: the list may be older than the relay named, so it is
+            // fetched again, and the client's resend of this EXTEND finds it then.
             match &self.known_relay_addrs {
                 Some(known) if !known.contains(&target_addr) => {
                     self.stats.dropped_mismatch += 1;
-                    self.table.by_key.get_mut(&key).unwrap().extend_failed = true;
+                    self.directory_wanted = true;
                     return Err(err(format!(
                         "circuit {:#010x}: EXTEND target {}:{} is not in the current directory; refusing (ALLIUM-H8)",
                         cell.circuit_id, target_addr.0, target_addr.1
@@ -1719,7 +1732,7 @@ impl RelayNode {
                 }
                 None if self.require_known_relay_addrs => {
                     self.stats.dropped_mismatch += 1;
-                    self.table.by_key.get_mut(&key).unwrap().extend_failed = true;
+                    self.directory_wanted = true;
                     return Err(err(format!(
                         "circuit {:#010x}: EXTEND target {}:{} refused -- no directory has been loaded yet \
                          (require_known_relay_addrs is set); refusing (ALLIUM-H8)",
@@ -3661,6 +3674,32 @@ mod tests {
             ForwardOutcome::NeedExtend { target_addr, .. } => assert_eq!(target_addr, addr(MIDDLE_ADDR)),
             other => panic!("expected NeedExtend, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_extend_to_an_unlisted_relay_asks_for_the_directory_and_can_be_repeated() {
+        let mut options = node_options("guard");
+        options.allow_private_extend = true;
+        let mut node = RelayNode::new(options).unwrap();
+        node.set_known_relay_addrs(Some(HashSet::from([addr(EXIT_ADDR)])));
+        let client_keys = establish(&mut node, &addr(CLIENT_ADDR), CIRCUIT);
+        let mut client_hop = client_keys.to_onion_crypto("client", 0).unwrap();
+
+        let mut extend = |node: &mut RelayNode, seq: u32| {
+            let sealed = client_hop
+                .seal_payload(&[7u8; 100], seq, addr(MIDDLE_ADDR), Some(crate::layer::Kind::EXTEND), None)
+                .unwrap();
+            let cell = seal_into_cell(&sealed, CIRCUIT, Some(Command::Data)).unwrap();
+            node.forward_data(&cell.pack(), &addr(CLIENT_ADDR))
+        };
+        assert!(!node.take_directory_wanted());
+        assert!(extend(&mut node, 0).is_err());
+        assert!(node.take_directory_wanted());
+        assert!(!node.take_directory_wanted());
+
+        // The fresh list has the relay: the same request now goes ahead.
+        node.set_known_relay_addrs(Some(HashSet::from([addr(MIDDLE_ADDR)])));
+        assert!(matches!(extend(&mut node, 1), Ok(ForwardOutcome::NeedExtend { .. })));
     }
 
     /// `require_known_relay_addrs`: with it

@@ -701,6 +701,30 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
+/// Least time between two directory fetches, however many EXTENDs ask for one: anyone
+/// with a circuit here can name an address that is not listed.
+const MIN_FETCH_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sleep until the next fetch is due: `after` from now, or sooner if one is asked for,
+/// though never within `min_gap` of the last, which began at `fetched_at`.
+fn wait_for_next_fetch(
+    wanted: &std::sync::mpsc::Receiver<()>,
+    fetched_at: std::time::Instant,
+    after: std::time::Duration,
+    min_gap: std::time::Duration,
+) {
+    match wanted.recv_timeout(after) {
+        Ok(()) => {
+            std::thread::sleep(min_gap.saturating_sub(fetched_at.elapsed()));
+            // One fetch answers everything asked for so far.
+            while wanted.try_recv().is_ok() {}
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        // Nobody is left to ask: keep to the schedule.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(after),
+    }
+}
+
 pub(crate) fn spawn_directory_refresher(node: &Rc<RefCell<RelayNode>>, relay: &RelayArgs) -> Result<(), String> {
     if relay.authority.is_none() {
         return Ok(());
@@ -730,6 +754,7 @@ pub(crate) fn spawn_directory_refresher(node: &Rc<RefCell<RelayNode>>, relay: &R
     let refresh_interval = relay.publish_interval.max(1.0);
 
     let (tx, rx) = std::sync::mpsc::channel::<std::collections::HashSet<Addr>>();
+    let (wanted_tx, wanted_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         // Bugfix: on a coordinated restart --
         // every relay in the network coming up together, as after a
@@ -754,6 +779,7 @@ pub(crate) fn spawn_directory_refresher(node: &Rc<RefCell<RelayNode>>, relay: &R
         const FAST_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
         let started = std::time::Instant::now();
         loop {
+            let fetched_at = std::time::Instant::now();
             // Bugfix: this whole cycle used to
             // run outside any panic guard, so a panic anywhere in it (a
             // future edit introducing an `.unwrap()`, or an unforeseen one
@@ -814,13 +840,16 @@ pub(crate) fn spawn_directory_refresher(node: &Rc<RefCell<RelayNode>>, relay: &R
             }
             let steady_state = std::time::Duration::from_secs_f64(refresh_interval);
             let sleep_for = if started.elapsed() < FAST_RETRY_WINDOW { FAST_RETRY_INTERVAL.min(steady_state) } else { steady_state };
-            std::thread::sleep(sleep_for);
+            wait_for_next_fetch(&wanted_rx, fetched_at, sleep_for, MIN_FETCH_GAP);
         }
     });
 
     let node = node.clone();
     tokio::task::spawn_local(async move {
         loop {
+            if node.borrow_mut().take_directory_wanted() {
+                let _ = wanted_tx.send(());
+            }
             match rx.try_recv() {
                 Ok(known) => node.borrow_mut().set_known_relay_addrs(Some(known)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1371,6 +1400,27 @@ mod tests {
         assert_eq!(delays, vec![5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0]);
         // Enormous failure counts neither overflow nor exceed the cap.
         assert_eq!(next_publish_delay(1200.0, u32::MAX), 300.0);
+    }
+
+    #[test]
+    fn a_wanted_directory_is_fetched_early_but_not_within_the_minimum_gap() {
+        use std::time::{Duration, Instant};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hour = Duration::from_secs(3600);
+        let gap = Duration::from_millis(200);
+
+        // Asked for twice: one wait, ending once the gap has passed.
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        let fetched_at = Instant::now();
+        wait_for_next_fetch(&rx, fetched_at, hour, gap);
+        assert!(fetched_at.elapsed() >= gap && fetched_at.elapsed() < hour);
+        assert!(rx.try_recv().is_err());
+
+        // Not asked for: the schedule stands.
+        let started = Instant::now();
+        wait_for_next_fetch(&rx, started, gap, Duration::ZERO);
+        assert!(started.elapsed() >= gap);
     }
 
     #[test]

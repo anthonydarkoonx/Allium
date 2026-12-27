@@ -1,4 +1,4 @@
-# Security status of Allium v12.04
+# Security status of Allium v12.05
 
 This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
@@ -88,6 +88,7 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **A relay fetches the directory when asked to extend to a relay it does not list** (at most once every 5 s), and no longer fails the circuit for it. It refreshed only every `--publish-interval` (20 minutes by default) after its first minute, so a newly joined relay could be refused for that long. It still never extends to an unlisted address: the client's resend is accepted once the relay is listed. A private or loopback target still fails the circuit.
 - **Connections are set up over lossy links.** Setup requests are sent again while they go unanswered: the circuit handshakes (client and relay to relay), the descriptor lookup and publish, the introduction, both rendezvous joins and the service's session key. In a loopback test with 20 ms delay and loss between the guard and the client or service, failed hidden-service connections went from 23 of 120 to 0 at 1% loss and from 34 to 0 at 2%. Real networks were not measured.
 - **A repeated CREATE is now answered, not dropped.** A relay or authority keeps each reply for 60 s (4,096 at most) and gives it again for a byte-identical CREATE from the same address on the same circuit, while that circuit's keys exist. It creates no new state and still counts against the rate limiter. A different CREATE under the same key is still dropped. Likewise a relay sends EXTENDED again for the identical EXTEND and still refuses any other second EXTEND, and a rendezvous point answers a repeated join again (before, a repeat paired the circuit with itself).
 - **The client skips a session key that does not authenticate** and goes on waiting, where it gave up at once. It still accepts none but an authentic one.
