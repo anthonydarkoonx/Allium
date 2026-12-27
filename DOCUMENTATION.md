@@ -633,7 +633,7 @@ The release includes `vendor/` and `vendor-server/`, so the build on the server 
 (cd Authority && cargo test --release)
 ```
 
-At v12.03 these run 696, 872 and 882 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
+At v12.03 these run 697, 872 and 882 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
 
 ### 10.2 Fuzz test
 
