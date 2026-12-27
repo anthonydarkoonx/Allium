@@ -15,6 +15,7 @@ use std::net::UdpSocket;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use allium::handshake::resend_until_answered;
 use allium::circuit::{Addr, CircuitBuilder, CircuitError, EncryptOptions, DEFAULT_SEND_JITTER};
 use allium::consensus::{
     compute_consensus, decode_vote, default_quorum, encode_vote_request, missing_identities, Trust,
@@ -148,14 +149,6 @@ pub fn dir_round_trip(
     }
 
     receive_reassembled(&builder)
-}
-
-/// Like [`dir_round_trip`], but routes over an already-built circuit
-/// (extending it to `authority_addr` as the final hop) instead of
-/// contacting the authority directly -- see the hidden-service flows
-/// (Tasks #16/#17), which are the only callers that need this.
-pub fn receive_over_circuit(builder: &CircuitBuilder<'_>) -> Result<Vec<u8>, DirClientError> {
-    receive_reassembled(builder)
 }
 
 fn receive_reassembled(builder: &CircuitBuilder<'_>) -> Result<Vec<u8>, DirClientError> {
@@ -1252,11 +1245,28 @@ pub fn dir_round_trip_over_circuit(
     let require_pq = args.require_pq.unwrap_or(false);
     let builder =
         build_generic_circuit(&sock, &hops, Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT), 1, Some(trusted), label, Some(args.kem_keys.clone()), require_pq)?;
-    let mut builder = builder;
-    for wire_bytes in fragment_message(request_bytes, DEFAULT_MTU) {
-        builder.send(&wire_bytes, authority_addr.clone(), EncryptOptions::default())?;
-    }
-    receive_over_circuit(&builder)
+    // Sent again while no whole reply has arrived: a fetch, or a publish of the same
+    // descriptor, can be given to the authority twice.
+    let patience = Duration::from_secs_f64((DIR_ROUND_TRIP_TIMEOUT * 4.0).max(10.0));
+    let pieces = fragment_message(request_bytes, DEFAULT_MTU);
+    let mut exchange = (builder, DirReassembler::new(64));
+    resend_until_answered(
+        &mut exchange,
+        patience,
+        Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT),
+        |(builder, _)| -> Result<(), DirClientError> {
+            for wire_bytes in &pieces {
+                builder.send(wire_bytes, authority_addr.clone(), EncryptOptions::default())?;
+            }
+            Ok(())
+        },
+        |(builder, reassembler), left| match builder.receive(Some(left)) {
+            Ok(raw) => Ok(reassembler.push(&raw)?),
+            Err(CircuitError::Io(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+    )?
+    .ok_or_else(|| DirClientError("directory authority did not answer in time".to_string()))
 }
 
 /// Build an n-hop circuit through arbitrary `(name, addr)` pairs.

@@ -63,7 +63,7 @@ fn broken(why: &str) -> io::Error {
 }
 
 impl HsPipe {
-    pub(crate) fn start(circuit: OwnedCircuit, session: HsSession, reassembler: HsReassembler) -> HsPipe {
+    pub(crate) fn start(circuit: OwnedCircuit, session: HsSession, reassembler: HsReassembler, handshake: Handshake) -> HsPipe {
         let shared = Arc::new(Shared {
             circuit,
             state: Mutex::new(State { tunnel: Tunnel::new(session, Instant::now()), failed: None, closed_at: None }),
@@ -71,7 +71,7 @@ impl HsPipe {
             abandoned: AtomicBool::new(false),
         });
         let for_thread = Arc::clone(&shared);
-        std::thread::spawn(move || drive(&for_thread, reassembler));
+        std::thread::spawn(move || drive(&for_thread, reassembler, &handshake));
         HsPipe { shared }
     }
 
@@ -136,8 +136,27 @@ impl Drop for HsPipe {
     }
 }
 
-fn drive(shared: &Shared, mut reassembler: HsReassembler) {
-    let mut last_received = Instant::now();
+/// The service's session-key message, and what this end has to do about it: it is
+/// sent once over links that lose packets, and nothing works without it.
+pub(crate) enum Handshake {
+    /// The service's end: send it again until the client is heard from.
+    Announce(Vec<u8>),
+    /// The client's end: say it has arrived, now and whenever it arrives again.
+    Acknowledge(Vec<u8>),
+}
+
+/// How long the service goes on repeating its session key to a silent client.
+const ANNOUNCE_LIMIT: Duration = Duration::from_secs(30);
+
+fn drive(shared: &Shared, mut reassembler: HsReassembler, handshake: &Handshake) {
+    let started = Instant::now();
+    let mut last_received = started;
+    let mut announce_after = Duration::from_millis(750);
+    let mut next_announce = started + announce_after;
+    if let Handshake::Acknowledge(_) = handshake {
+        let greeting = shared.lock().tunnel.greeting();
+        shared.transmit(greeting);
+    }
     loop {
         // Waited for without the circuit lock, so sending is never blocked.
         let readable = match crate::transport::wait_readable(shared.circuit.raw_fd(), TICK) {
@@ -152,13 +171,25 @@ fn drive(shared: &Shared, mut reassembler: HsReassembler) {
             let raw = shared.circuit.lock().receive(Some(Duration::from_millis(250)));
             if let Ok(Ok(Some(message))) = raw.map(|raw| reassembler.push(&raw)) {
                 last_received = Instant::now();
-                replies = shared.lock().tunnel.on_message(&message, last_received);
+                let mut state = shared.lock();
+                replies = match handshake {
+                    Handshake::Acknowledge(seen) if *seen == message => state.tunnel.greeting().into_iter().collect(),
+                    _ => state.tunnel.on_message(&message, last_received),
+                };
             }
         }
         shared.circuit.keepalive_if_due();
 
         let abandoned = shared.abandoned.load(Ordering::SeqCst);
         let mut state = shared.lock();
+        if let Handshake::Announce(message) = handshake {
+            let now = Instant::now();
+            if !state.tunnel.heard_peer() && now >= next_announce && now.duration_since(started) < ANNOUNCE_LIMIT {
+                replies.push(message.clone());
+                announce_after = (announce_after * 2).min(Duration::from_secs(2));
+                next_announce = now + announce_after;
+            }
+        }
         match state.tunnel.on_timer(Instant::now()) {
             Ok(due) => replies.extend(due),
             Err(e) => {

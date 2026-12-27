@@ -811,6 +811,9 @@ struct HsRelayState {
     /// circuit key -> the *other* side's circuit key, once a rendezvous
     /// pair has joined -- how RENDEZVOUS_DATA finds its partner.
     partner: HashMap<CircuitKeyTuple, CircuitKeyTuple>,
+    /// circuit key -> the cookie it was paired with, so that a join sent again is
+    /// recognised.
+    joined_with: HashMap<CircuitKeyTuple, Vec<u8>>,
 }
 
 impl HsRelayState {
@@ -860,6 +863,30 @@ impl HsRelayState {
         self.intro.remove(auth_pubkey);
         self.intro_rate.remove(auth_pubkey);
         self.intro_rate_per_sender.retain(|(a, _), _| a.as_slice() != auth_pubkey);
+    }
+
+    /// Act on a RENDEZVOUS_JOIN from `key`: pair it with the circuit waiting on
+    /// `cookie`, or record it as waiting. Returns whom to answer, and with what.
+    fn join_rendezvous(&mut self, cookie: Vec<u8>, key: &CircuitKeyTuple, now: f64) -> Vec<(CircuitKeyTuple, bool, &'static str)> {
+        // The same join again means its sender has not had the answer. Without this, a
+        // circuit still waiting would be paired with itself.
+        if self.joined_with.get(key) == Some(&cookie) {
+            return vec![(key.clone(), true, "joined")];
+        }
+        if self.pending_rendezvous.get(&cookie).is_some_and(|(waiting, _)| waiting == key) {
+            return vec![(key.clone(), true, "waiting for the other side")];
+        }
+        let Some(first) = self.take_pending_rendezvous(&cookie, now) else {
+            return match self.register_pending_rendezvous(cookie, key, now) {
+                Ok(()) => vec![(key.clone(), true, "waiting for the other side")],
+                Err(reason) => vec![(key.clone(), false, reason)],
+            };
+        };
+        self.partner.insert(key.clone(), first.clone());
+        self.partner.insert(first.clone(), key.clone());
+        self.joined_with.insert(key.clone(), cookie.clone());
+        self.joined_with.insert(first.clone(), cookie);
+        vec![(first, true, "joined"), (key.clone(), true, "joined")]
     }
 
     /// Take the circuit waiting on `cookie`, if one is waiting and not stale.
@@ -997,8 +1024,10 @@ impl SocksExit {
             forget_reassemblers.borrow_mut().forget_circuit(key);
             let mut s = forget_hs_state.borrow_mut();
             s.hs_drop_reassembler(key);
+            s.joined_with.remove(key);
             if let Some(partner) = s.partner.remove(key) {
                 s.partner.remove(&partner);
+                s.joined_with.remove(&partner);
             }
             // Drop this auth_pubkey's rate limiter along with its
             // registration, so `intro_rate` never outgrows `intro`.
@@ -1201,32 +1230,10 @@ impl SocksExit {
 
     async fn hs_handle_rendezvous_join(node: &Rc<RefCell<RelayNode>>, key: CircuitKeyTuple, message: &[u8], hs_state: &Rc<RefCell<HsRelayState>>) {
         let Ok(cookie) = crate::hswire::decode_rendezvous_join(message) else { return };
-        let now = now_secs();
-        let first = {
-            let mut s = hs_state.borrow_mut();
-            match s.take_pending_rendezvous(&cookie, now) {
-                Some(first) => Ok(Some(first)),
-                None => s.register_pending_rendezvous(cookie, &key, now).map(|()| None),
-            }
-        };
-        let first = match first {
-            Ok(first) => first,
-            Err(reason) => {
-                SocksExit::hs_send(node, &key, &crate::hswire::encode_rendezvous_joined(false, reason)).await;
-                return;
-            }
-        };
-        let Some(first) = first else {
-            SocksExit::hs_send(node, &key, &crate::hswire::encode_rendezvous_joined(true, "waiting for the other side")).await;
-            return;
-        };
-        {
-            let mut s = hs_state.borrow_mut();
-            s.partner.insert(key.clone(), first.clone());
-            s.partner.insert(first.clone(), key.clone());
+        let replies = hs_state.borrow_mut().join_rendezvous(cookie, &key, now_secs());
+        for (to, ok, message) in replies {
+            SocksExit::hs_send(node, &to, &crate::hswire::encode_rendezvous_joined(ok, message)).await;
         }
-        SocksExit::hs_send(node, &first, &crate::hswire::encode_rendezvous_joined(true, "joined")).await;
-        SocksExit::hs_send(node, &key, &crate::hswire::encode_rendezvous_joined(true, "joined")).await;
     }
 
     async fn hs_handle_rendezvous_data(node: &Rc<RefCell<RelayNode>>, key: CircuitKeyTuple, message: Vec<u8>, hs_state: &Rc<RefCell<HsRelayState>>) {
@@ -3254,6 +3261,29 @@ mod tests {
         let held = s.reassemblers.get(&k).map_or(0, |r| r.buffered_bytes());
         assert!(held <= 8 * 1024, "held {held}"); // the intended policy, as a literal, not the constant under test
         assert_eq!(s.reassembly_bytes, held);
+    }
+
+    #[test]
+    fn test_a_repeated_rendezvous_join_gets_the_same_answer_and_never_pairs_a_circuit_with_itself() {
+        let mut s = HsRelayState::default();
+        let (client, service) = (ck(1), ck(2));
+        let cookie = vec![7u8; 32];
+        let waiting = vec![(client.clone(), true, "waiting for the other side")];
+
+        assert_eq!(s.join_rendezvous(cookie.clone(), &client, 1000.0), waiting);
+        assert_eq!(s.join_rendezvous(cookie.clone(), &client, 1001.0), waiting);
+        assert!(s.partner.is_empty());
+
+        assert_eq!(
+            s.join_rendezvous(cookie.clone(), &service, 1002.0),
+            vec![(client.clone(), true, "joined"), (service.clone(), true, "joined")]
+        );
+        for side in [&client, &service] {
+            assert_eq!(s.join_rendezvous(cookie.clone(), side, 1003.0), vec![(side.clone(), true, "joined")]);
+        }
+        assert_eq!(s.partner.get(&client), Some(&service));
+        assert_eq!(s.partner.get(&service), Some(&client));
+        assert!(s.pending_rendezvous.is_empty());
     }
 
     #[test]

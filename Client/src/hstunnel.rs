@@ -62,6 +62,8 @@ pub struct Tunnel {
     /// Losses of frames below this belong to a loss already reacted to.
     recover: u64,
     last_heard: Instant,
+    /// Whether anything from the peer has ever authenticated.
+    heard: bool,
     close_sent: bool,
     // receiving
     expected: u64,
@@ -83,6 +85,7 @@ impl Tunnel {
             peer_next: 0,
             recover: 0,
             last_heard: now,
+            heard: false,
             close_sent: false,
             expected: 0,
             held: BTreeMap::new(),
@@ -165,11 +168,24 @@ impl Tunnel {
     pub fn on_message(&mut self, message: &[u8], now: Instant) -> Vec<Vec<u8>> {
         let Ok(sealed) = decode_rendezvous_data(message) else { return Vec::new() };
         let Ok(frame) = self.session.open(&sealed) else { return Vec::new() };
+        self.heard = true;
         match frame {
             OpenedFrame::Ack { next, bitmap } => self.on_ack(next, bitmap, now),
             OpenedFrame::Data { seq, data } => self.on_frame(seq, Delivery::Data(data), now),
             OpenedFrame::Close { seq } => self.on_frame(seq, Delivery::Close, now),
         }
+    }
+
+    /// Whether the peer has shown that it holds the session keys.
+    #[must_use]
+    pub fn heard_peer(&self) -> bool {
+        self.heard
+    }
+
+    /// An acknowledgement to send without waiting for data: it tells the peer that
+    /// this side has the session.
+    pub fn greeting(&mut self) -> Option<Vec<u8>> {
+        self.ack_message()
     }
 
     fn on_frame(&mut self, seq: u64, delivery: Delivery, now: Instant) -> Vec<Vec<u8>> {

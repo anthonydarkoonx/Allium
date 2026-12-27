@@ -1,6 +1,6 @@
 # Allium documentation
 
-This is the operator and user guide for Allium v12.03. For a short overview and a five-minute start, see [`README.md`](README.md).
+This is the operator and user guide for Allium v12.04. For a short overview and a five-minute start, see [`README.md`](README.md).
 
 The guide was checked against the v11.43 source and binaries, and updated for later changes where they apply. Where a behaviour is a limitation or an open gap, it says so. Defaults quoted below are meant to be the ones in this release.
 
@@ -313,8 +313,8 @@ The client parses its own arguments; it has no `-h`. The `--config PATH` (or `-f
 | `--allow-udp` | off | Enable SOCKS5 UDP ASSOCIATE (the exit also needs `--allow-udp-ports`) |
 | `--min-guard-age SECONDS` | 21600 | Minimum directory history for an unpinned guard. `0` turns the check off |
 | `--state-file PATH` | `~/.allium/state` | Where the chosen guard and guard history are kept. `""` disables persistence |
-| `--timeout SECONDS` | 5 | Per-hop handshake reply timeout |
-| `--retries N` | 2 | Handshake retries per hop |
+| `--timeout SECONDS` | 5 | Per-hop handshake reply timeout, per attempt |
+| `--retries N` | 2 | Extra attempts per hop. An unanswered handshake is resent after 0.75 s and then at least every 2 s, until the time of all attempts has passed |
 | `--connect-attempts N` | 3 | How many times to try a stream CONNECT (at least 1) |
 | `--connect-timeout SECONDS` | 15 | Per-attempt CONNECT timeout (must be positive) |
 | `--keepalive-interval SECONDS` | 90 | Keepalive so the circuit is not pruned while idle. `0` disables |
@@ -633,7 +633,7 @@ The release includes `vendor/` and `vendor-server/`, so the build on the server 
 (cd Authority && cargo test --release)
 ```
 
-At v12.03 these run 697, 872 and 882 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
+At v12.04 these run 694, 874 and 883 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
 
 ### 10.2 Fuzz test
 

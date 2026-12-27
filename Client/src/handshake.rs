@@ -1010,6 +1010,44 @@ fn recv_from(sock: &UdpSocket, expected_addr: SocketAddr, timeout: Duration) -> 
     }
 }
 
+/// First wait for an answer before a request is sent again; it doubles from there.
+pub(crate) const FIRST_RESEND: Duration = Duration::from_millis(750);
+/// Longest wait between two sendings of the same request.
+const MAX_RESEND: Duration = Duration::from_secs(2);
+
+/// Send a request and wait for its answer, sending it again for as long as none comes.
+///
+/// `wait` returns `None` when the time it was given passes, and also for a datagram it
+/// chooses to ignore; it is then called again for whatever is left. Gives up with `None`
+/// after `patience`.
+pub fn resend_until_answered<S, T, E>(
+    state: &mut S,
+    patience: Duration,
+    first_resend: Duration,
+    mut send: impl FnMut(&mut S) -> Result<(), E>,
+    mut wait: impl FnMut(&mut S, Duration) -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    let deadline = Instant::now() + patience;
+    let mut interval = first_resend.min(FIRST_RESEND);
+    loop {
+        send(state)?;
+        let until = (Instant::now() + interval).min(deadline);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Some(answer) = wait(state, left)? {
+                return Ok(Some(answer));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        interval = (interval * 2).min(MAX_RESEND);
+    }
+}
+
 /// Client side of the X25519 handshake.
 ///
 /// Pinning is mandatory: [`HandshakeClient::new`] refuses to build a
@@ -1563,14 +1601,50 @@ impl HandshakeClient {
         circuit_id: u32,
         max_cookie_retries: u32,
     ) -> Result<HandshakeKeys, HandshakeError> {
+        self.handshake_within(sock, relay_addr, circuit_id, max_cookie_retries, self.timeout)
+    }
+
+    /// [`Self::handshake`], waiting up to `patience` for each answer and sending the same
+    /// CREATE again while there is none. A relay answers a repeat with the reply it already
+    /// gave, so it does not matter whether the request or the reply was the one lost.
+    pub(crate) fn handshake_within(
+        &mut self,
+        sock: &UdpSocket,
+        relay_addr: SocketAddr,
+        circuit_id: u32,
+        max_cookie_retries: u32,
+        patience: Duration,
+    ) -> Result<HandshakeKeys, HandshakeError> {
         let mut cookie: Option<[u8; COOKIE_SIZE]> = None;
         let attempts = max_cookie_retries + 1;
         for attempt in 1..=attempts {
-            let message = self.create(circuit_id, cookie)?;
-            for datagram in message.datagrams()? {
-                sock.send_to(&datagram, relay_addr).map_err(|e| HandshakeError::Timeout(e.to_string()))?;
-            }
-            let datagram = recv_from(sock, relay_addr, self.timeout)?;
+            let datagrams = self.create(circuit_id, cookie)?.datagrams()?;
+            let answer = resend_until_answered(
+                &mut (),
+                patience,
+                self.timeout,
+                |_| -> Result<(), HandshakeError> {
+                    for datagram in &datagrams {
+                        sock.send_to(datagram, relay_addr).map_err(|e| HandshakeError::Timeout(e.to_string()))?;
+                    }
+                    Ok(())
+                },
+                |_, left| {
+                    let datagram = match recv_from(sock, relay_addr, left) {
+                        Ok(d) => d,
+                        Err(HandshakeError::Timeout(_)) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    // A second copy of the challenge already answered.
+                    let repeated = cookie.is_some()
+                        && coerce_cell(&datagram).is_ok_and(|c| c.command == Command::CreateChallenge)
+                        && self.parse_challenge(&datagram, Some(circuit_id)).ok() == cookie;
+                    Ok((!repeated).then_some(datagram))
+                },
+            )?;
+            let Some(datagram) = answer else {
+                return Err(HandshakeError::Timeout("timed out waiting for a reply from the expected source".into()));
+            };
             let reply_cell = coerce_cell(&datagram)?;
             if reply_cell.command == Command::CreateChallenge {
                 if attempt == attempts {

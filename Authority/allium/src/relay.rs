@@ -90,6 +90,43 @@ pub const DEFAULT_CLEANUP_INTERVAL: f64 = 30.0;
 /// How long a relay waits for a CREATED reply after relaying a CREATE on
 /// behalf of an EXTEND. Unused by anything ported so far.
 pub const DEFAULT_EXTEND_TIMEOUT: f64 = 5.0;
+
+/// How long the reply to a CREATE is kept, to answer a resend of it. Longer than a client
+/// goes on resending one.
+const CREATE_REPLY_TTL: f64 = 60.0;
+/// Most CREATE replies kept at once; the oldest goes first.
+const MAX_CREATE_REPLIES: usize = 4096;
+
+/// The replies already given to CREATEs, by replay key.
+///
+/// A client whose reply was lost sends the same CREATE again. Answering it afresh would make new
+/// keys for a circuit that already has some, and dropping it would leave the client with none, so
+/// the same reply goes out again. Only a byte-identical payload from the same address and circuit
+/// gets it, and it changes nothing here.
+#[derive(Default)]
+struct CreateReplies {
+    by_key: HashMap<Vec<u8>, (Vec<u8>, Cell, f64)>,
+    order: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl CreateReplies {
+    fn remember(&mut self, key: Vec<u8>, payload: Vec<u8>, reply: Cell, at: f64) {
+        while self.order.len() >= MAX_CREATE_REPLIES {
+            match self.order.pop_front() {
+                Some(old) => self.by_key.remove(&old),
+                None => break,
+            };
+        }
+        if self.by_key.insert(key.clone(), (payload, reply, at)).is_none() {
+            self.order.push_back(key);
+        }
+    }
+
+    fn get(&self, key: &[u8], payload: &[u8], at: f64) -> Option<Cell> {
+        let (sent, reply, made_at) = self.by_key.get(key)?;
+        (sent == payload && at - made_at <= CREATE_REPLY_TTL).then(|| reply.clone())
+    }
+}
 /// CREATE cells accepted per source IP per second. Unused by anything
 /// ported so far.
 pub const DEFAULT_CREATE_RATE: f64 = 20.0;
@@ -871,6 +908,7 @@ impl Default for RelayNodeOptions {
 pub struct RelayNode {
     pub handshake: HandshakeRelay,
     handshake_replay: HandshakeReplayGuard,
+    create_replies: CreateReplies,
     create_rate_limiter: RateLimiter,
     challenge_budget: ChallengeBudget,
     pub keys_by_circuit: HashMap<CircuitKeyTuple, HandshakeKeys>,
@@ -1017,6 +1055,7 @@ impl RelayNode {
         let mut node = RelayNode {
             handshake,
             handshake_replay,
+            create_replies: CreateReplies::default(),
             create_rate_limiter,
             challenge_budget: ChallengeBudget::new(now()),
             keys_by_circuit: HashMap::new(),
@@ -1264,6 +1303,9 @@ impl RelayNode {
             self.stats.dropped_create_rate_limited += 1;
             return None;
         }
+        if let Some(again) = self.earlier_create_reply(cell.circuit_id, &cell.payload, peer_addr) {
+            return Some(again);
+        }
         let sock_addr = to_socket_addr(peer_addr);
         let reply = self.handshake.respond(datagram, sock_addr).ok()?;
         self.finish_create(cell.circuit_id, &cell.payload, reply, peer_addr)
@@ -1275,6 +1317,9 @@ impl RelayNode {
         if !self.create_rate_limiter.allow(&peer_addr.0, 1.0) {
             self.stats.dropped_create_rate_limited += 1;
             return None;
+        }
+        if let Some(again) = self.earlier_create_reply(message.circuit_id, &message.payload, peer_addr) {
+            return Some(again);
         }
         let sock_addr = to_socket_addr(peer_addr);
         let reply = self.handshake.respond_reassembled(message, sock_addr).ok()?;
@@ -1329,6 +1374,14 @@ impl RelayNode {
         }
     }
 
+    /// The reply already given to this very CREATE, if the circuit it set up is still here.
+    fn earlier_create_reply(&mut self, circuit_id: u32, payload: &[u8], peer_addr: &Addr) -> Option<Cell> {
+        let replay_key = self.create_replay_key(circuit_id, payload, peer_addr);
+        let reply = self.create_replies.get(&replay_key, payload, now())?;
+        let key: CircuitKeyTuple = (peer_addr.0.clone(), peer_addr.1, circuit_id);
+        self.keys_by_circuit.contains_key(&key).then_some(reply)
+    }
+
     fn finish_create(&mut self, circuit_id: u32, payload: &[u8], reply: Cell, peer_addr: &Addr) -> Option<Cell> {
         if reply.command == Command::CreateChallenge {
             self.stats.create_challenges_issued += 1;
@@ -1336,7 +1389,7 @@ impl RelayNode {
         }
 
         let replay_key = self.create_replay_key(circuit_id, payload, peer_addr);
-        if !self.handshake_replay.accept(replay_key) {
+        if !self.handshake_replay.accept(replay_key.clone()) {
             self.stats.dropped_replay += 1;
             return None;
         }
@@ -1375,6 +1428,7 @@ impl RelayNode {
             hook(self, peer_addr, circuit_id);
             self.post_create_hook = Some(hook);
         }
+        self.create_replies.remember(replay_key, payload.to_vec(), reply.clone(), now());
         Some(reply)
     }
 
@@ -2856,13 +2910,27 @@ mod tests {
     }
 
     #[test]
+    fn test_handle_create_repeat_gets_the_same_reply_and_changes_nothing() {
+        let mut node = RelayNode::new(node_options("guard")).unwrap();
+        let mut c = client();
+        let datagram = c.create_bytes(CIRCUIT, None).unwrap();
+        let first = node.handle_create(&datagram, &addr(CLIENT_ADDR)).expect("first reply");
+        // The client missed the reply and sends the very same CREATE again.
+        let again = node.handle_create(&datagram, &addr(CLIENT_ADDR)).expect("repeated reply");
+        assert_eq!(first.pack(), again.pack());
+        assert_eq!(node.stats.handshakes_created, 1);
+    }
+
+    #[test]
     fn test_handle_create_replay_is_rejected() {
         let mut node = RelayNode::new(node_options("guard")).unwrap();
         let mut c = client();
         let datagram = c.create_bytes(CIRCUIT, None).unwrap();
         assert!(node.handle_create(&datagram, &addr(CLIENT_ADDR)).is_some());
-        // A byte-identical replay of the same CREATE must be dropped.
-        assert!(node.handle_create(&datagram, &addr(CLIENT_ADDR)).is_none());
+        // The same ephemeral key on the same circuit, but not the same CREATE.
+        let other = c.create_bytes(CIRCUIT, None).unwrap();
+        assert_ne!(datagram, other);
+        assert!(node.handle_create(&other, &addr(CLIENT_ADDR)).is_none());
         assert_eq!(node.stats.dropped_replay, 1);
     }
 

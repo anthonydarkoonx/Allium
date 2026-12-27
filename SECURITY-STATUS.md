@@ -1,4 +1,4 @@
-# Security status of Allium v12.03
+# Security status of Allium v12.04
 
 This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
@@ -88,6 +88,9 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **Connections are set up over lossy links.** Setup requests are sent again while they go unanswered: the circuit handshakes (client and relay to relay), the descriptor lookup and publish, the introduction, both rendezvous joins and the service's session key. In a loopback test with 20 ms delay and loss between the guard and the client or service, failed hidden-service connections went from 23 of 120 to 0 at 1% loss and from 34 to 0 at 2%. Real networks were not measured.
+- **A repeated CREATE is now answered, not dropped.** A relay or authority keeps each reply for 60 s (4,096 at most) and gives it again for a byte-identical CREATE from the same address on the same circuit, while that circuit's keys exist. It creates no new state and still counts against the rate limiter. A different CREATE under the same key is still dropped. Likewise a relay sends EXTENDED again for the identical EXTEND and still refuses any other second EXTEND, and a rendezvous point answers a repeated join again (before, a repeat paired the circuit with itself).
+- **The client skips a session key that does not authenticate** and goes on waiting, where it gave up at once. It still accepts none but an authentic one.
 - **Lost hidden-service data is resent.** Client and service number every frame inside the end-to-end encryption, acknowledge it and resend what is missing; each frame fits one cell. In loopback tests with 20 ms delay, successful transfers of 10 to 200 KB went from 17 to 52 of 60 at 0.5% loss, from 13 to 55 at 1% and from 3 to 37 at 2%. The failures looked at were connections that were never set up. Late, repeated and forged frames are dropped instead of ending the session.
 - **One circuit, or a few dozen, can no longer shut others out of a relay's reassembly budgets (R5, R6).** When the hidden-service budget is full the relay drops the circuit holding the most, and one circuit may hold 2 MiB of an exit's out-of-order stream data. Both were reproduced by tests that fail on the earlier code.
 - **Empty and tiny out-of-order fragments now count against an exit's stream budgets** (128 bytes each on top of their data). They counted for their data only, so about 16 million could be held. Reproduced by a test; the memory itself was not measured.

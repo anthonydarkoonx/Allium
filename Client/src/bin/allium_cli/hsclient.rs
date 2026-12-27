@@ -10,7 +10,7 @@
 //! that protocol changes in this port, only (as in every other command
 //! module) `asyncio`/coroutines become direct blocking calls.
 
-use crate::hspipe::HsPipe;
+use crate::hspipe::{Handshake, HsPipe};
 use allium::hstunnel::Delivery;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use allium::handshake::resend_until_answered;
 use allium::circuit::{Addr, CircuitBuilder, EncryptOptions};
 use allium::directory::{Directory, RelayDescriptor, ROLE_EXIT};
 use allium::dirwire::{decode_hs3_fetch_reply, encode_hs3_fetch_request};
@@ -39,7 +40,7 @@ use allium::socksproxy::HiddenServiceConnection;
 use crate::args::Args;
 use crate::cli_error::CliExit;
 use crate::dirclient::{
-    build_generic_circuit, build_generic_circuit_owned, cached_relay_directory, dir_round_trip_over_circuit, refresh_relay_directory,
+    build_generic_circuit_owned, cached_relay_directory, dir_round_trip_over_circuit, refresh_relay_directory,
     resolve_entry_hops, usable_under_require_pq,
 };
 use crate::helpers::{hex_encode, primary_authority, say, split_trust_keys};
@@ -97,35 +98,26 @@ pub(crate) fn hs_send_over_builder(circuit: &OwnedCircuit, message: &[u8]) -> io
     hs_send_on_builder(&mut b, final_addr, message)
 }
 
-/// Block until one complete hidden-service message arrives on `builder`,
-/// using a caller-supplied, persistent [`HsReassembler`] -- unlike a
-/// directory round trip's one-shot reassembler, an intro or rendezvous
-/// circuit is not thrown away after one reply.
-///
-/// Note this deliberately does *not* swallow a decode error from
-/// `reassembler.push` (unlike the socket-level "nothing arrived yet"
-/// timeout, which is retried): a malformed message is not transient, and
-/// the Python original lets exactly this one propagate uncaught too.
-fn hs_receive_message_on_builder(builder: &CircuitBuilder<'_>, reassembler: &mut HsReassembler, timeout: f64) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs_f64((timeout * 4.0).max(10.0));
-    loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply within timeout"));
-        }
-        let raw = match builder.receive(Some(Duration::from_secs_f64(timeout))) {
-            Ok(raw) => raw,
-            Err(_) => continue,
-        };
-        match reassembler.push(&raw) {
-            Ok(Some(message)) => return Ok(message),
-            Ok(None) => continue,
-            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-        }
-    }
+fn no_reply() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "no reply within timeout")
 }
 
-pub(crate) fn hs_receive_message(circuit: &OwnedCircuit, reassembler: &mut HsReassembler, timeout: f64) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs_f64((timeout * 4.0).max(10.0));
+/// Send `message` and wait for the next whole message back, sending it again for as
+/// long as none comes. For requests the other end can safely be given twice.
+pub(crate) fn hs_request(circuit: &OwnedCircuit, reassembler: &mut HsReassembler, message: &[u8], timeout: f64) -> io::Result<Vec<u8>> {
+    resend_until_answered(
+        reassembler,
+        Duration::from_secs_f64((timeout * 4.0).max(10.0)),
+        Duration::from_secs_f64(timeout),
+        |_| hs_send_over_builder(circuit, message),
+        |reassembler, left| hs_receive_within(circuit, reassembler, left),
+    )?
+    .ok_or_else(no_reply)
+}
+
+/// The next whole message on `circuit`, or `None` if none is complete within `wait`.
+pub(crate) fn hs_receive_within(circuit: &OwnedCircuit, reassembler: &mut HsReassembler, wait: Duration) -> io::Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + wait;
     // Matches `CircuitTransport::receive`'s shape (see `transport.rs`'s doc
     // there for the full write-up): the old version of this function took
     // `circuit.lock()` and then blocked *inside* that lock for up to
@@ -145,7 +137,7 @@ pub(crate) fn hs_receive_message(circuit: &OwnedCircuit, reassembler: &mut HsRea
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply within timeout"));
+            return Ok(None);
         }
         // Both ends of a rendezvous sit in this loop for as long as the tunnel
         // is open, so the keepalive goes from here.
@@ -162,7 +154,7 @@ pub(crate) fn hs_receive_message(circuit: &OwnedCircuit, reassembler: &mut HsRea
             Err(_) => continue,
         };
         match reassembler.push(&raw) {
-            Ok(Some(message)) => return Ok(message),
+            Ok(Some(message)) => return Ok(Some(message)),
             Ok(None) => continue,
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
         }
@@ -423,6 +415,14 @@ fn introduce_through_any<T>(
     }
 }
 
+/// How long a client waits, from its join, for the service's session key.
+const MEETING_PATIENCE: Duration = Duration::from_secs(50);
+/// How long the service has to show up before the introduction is sent again; the
+/// wait grows by this much each time.
+const INTRODUCE_RESEND_AFTER: Duration = Duration::from_secs(2);
+/// Resends of one introduction, within what its relay allows one sender.
+const MAX_INTRODUCE_RESENDS: u32 = 3;
+
 /// A live, end-to-end encrypted tunnel to a hidden service. `send`/
 /// `receive` move plaintext bytes (e.g. raw HTTP) -- the rendezvous circuit
 /// underneath and the [`HsSession`] sealing/opening every message are both
@@ -529,7 +529,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
         },
     )?;
 
-    let (_, (client_ephemeral, cookie, intro_secret)) = introduce_through_any(
+    let (_, (client_ephemeral, cookie, intro_secret, intro_circuit, introduce1)) = introduce_through_any(
         &directory,
         &descriptor.intro_points,
         intro,
@@ -545,7 +545,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
                 ("middle".to_string(), middle_addr.clone()),
                 ("intro".to_string(), (intro.host.clone(), intro.port)),
             ];
-            let mut intro_builder = build_generic_circuit(&intro_sock, &intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro", Some(intro_kem_keys(&args.kem_keys, &directory, intro)), args.require_pq.unwrap_or(false))
+            let intro_circuit = build_generic_circuit_owned(intro_sock, intro_hops, timeout_dur, retries, Some(intro_trust), "client-intro".to_string(), Some(intro_kem_keys(&args.kem_keys, &directory, intro)), args.require_pq.unwrap_or(false))
                 .map_err(|e| CliExit::error(format!("client: {e}")))?;
 
             // New for every attempt: an introduction that got through although
@@ -567,60 +567,119 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
 
             say(&format!("client: sending INTRODUCE1 via {}:{} (rendezvous at {}:{}) ...", intro.host, intro.port, rp_descriptor.host, rp_descriptor.port));
             let introduce1 = encode_introduce1(&intro.auth_public, &client_ephemeral_pub, &sealed).map_err(|e| CliExit::error(format!("client: {e}")))?;
-            hs_send_on_builder(&mut intro_builder, (intro.host.clone(), intro.port), &introduce1).map_err(|e| CliExit::error(format!("client: {e}")))?;
             let mut ack_reassembler = HsReassembler::new(64);
-            let ack_message = hs_receive_message_on_builder(&intro_builder, &mut ack_reassembler, timeout).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let ack_message = hs_request(&intro_circuit, &mut ack_reassembler, &introduce1, timeout).map_err(|e| CliExit::error(format!("client: {e}")))?;
             let (ok, msg) = decode_introduce_ack(&ack_message).map_err(|e| CliExit::error(format!("client: bad INTRODUCE_ACK: {e}")))?;
             if !ok {
                 return Err(CliExit::error(format!("client: introduction refused: {msg}")));
             }
             say(&format!("client: introduction point forwarded the request ({msg})"));
-            Ok((client_ephemeral, cookie, intro_secret))
+            Ok((client_ephemeral, cookie, intro_secret, intro_circuit, introduce1))
         },
     )?;
     let client_ephemeral_pub = PublicKey::from(&client_ephemeral).to_bytes();
 
     owned.set_keepalive(args.keepalive_interval.unwrap_or(90.0));
 
-    let mut reassembler = HsReassembler::new(64);
     say(&format!("client: joining rendezvous with cookie {}...", &hex_encode(&cookie)[..12.min(hex_encode(&cookie).len())]));
-    hs_send_over_builder(&owned, &encode_rendezvous_join(&cookie).map_err(|e| CliExit::error(format!("client: {e}")))?)
-        .map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let mut joined_message = hs_receive_message(&owned, &mut reassembler, timeout).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let (mut ok, mut msg) = decode_rendezvous_joined(&joined_message).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    if ok && msg.to_lowercase().contains("waiting") {
-        say("client: waiting for the service to join the rendezvous ...");
-        joined_message = hs_receive_message(&owned, &mut reassembler, 30.0).map_err(|e| CliExit::error(format!("client: {e}")))?;
-        (ok, msg) = decode_rendezvous_joined(&joined_message).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    }
-    if !ok {
-        return Err(CliExit::error(format!("client: rendezvous failed: {msg}")));
-    }
-    say(&format!("client: rendezvous joined ({msg}) -- waiting for the service's session key ..."));
-
-    let handshake_message = hs_receive_message(&owned, &mut reassembler, 30.0).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    let handshake_payload = decode_rendezvous_data(&handshake_message).map_err(|e| CliExit::error(format!("client: {e}")))?;
-    // Reject the old bare-32-byte-key handshake outright rather than
-    // accepting it -- a rendezvous point that never involves the real
-    // service can send exactly that, and (before this fix) fully
-    // impersonate the service to the client. `decode_rendezvous_handshake`
-    // requires the MAC-authenticated v2 shape.
-    let (service_ephemeral_pub, received_mac) = decode_rendezvous_handshake(&handshake_payload).map_err(|e| {
-        CliExit::error(format!(
-            "client: {e} -- refusing to fall back to the unauthenticated handshake (see ALLIUM-H6)"
-        ))
-    })?;
+    let join = encode_rendezvous_join(&cookie).map_err(|e| CliExit::error(format!("client: {e}")))?;
     let auth_key = rendezvous_auth_key(&intro_secret);
-    verify_rendezvous_mac(
-        &auth_key,
-        &client_ephemeral_pub,
-        &service_ephemeral_pub,
-        &descriptor.encryption_public,
-        &cookie,
-        &rp_descriptor.identity_public,
-        &received_mac,
-    )
-    .map_err(|e| CliExit::error(format!("client: {e}")))?;
+
+    /// What has happened so far while waiting for the service.
+    struct Meeting {
+        reassembler: HsReassembler,
+        joined: bool,
+        told_waiting: bool,
+        next_introduction: Instant,
+        introductions_resent: u32,
+        refused_handshake: Option<String>,
+    }
+    let mut meeting = Meeting {
+        reassembler: HsReassembler::new(64),
+        joined: false,
+        told_waiting: false,
+        next_introduction: Instant::now() + INTRODUCE_RESEND_AFTER,
+        introductions_resent: 0,
+        refused_handshake: None,
+    };
+    // Every message on the way here can be lost, and the client cannot tell which
+    // was: the join and the introduction are resent until the rendezvous point says
+    // the service has joined, and the service repeats its session key by itself.
+    let answer = resend_until_answered(
+        &mut meeting,
+        MEETING_PATIENCE,
+        timeout_dur,
+        |meeting| {
+            if meeting.joined {
+                return Ok(());
+            }
+            hs_send_over_builder(&owned, &join).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            if meeting.introductions_resent < MAX_INTRODUCE_RESENDS && Instant::now() >= meeting.next_introduction {
+                // The service ignores a copy of an introduction it has had. A failure
+                // to send shows up as the service not joining.
+                let _ = hs_send_over_builder(&intro_circuit, &introduce1);
+                meeting.introductions_resent += 1;
+                meeting.next_introduction = Instant::now() + INTRODUCE_RESEND_AFTER * (meeting.introductions_resent + 1);
+            }
+            Ok(())
+        },
+        |meeting, left| {
+            let received = hs_receive_within(&owned, &mut meeting.reassembler, left).map_err(|e| CliExit::error(format!("client: {e}")))?;
+            let Some(message) = received else { return Ok(None) };
+            if let Ok((ok, msg)) = decode_rendezvous_joined(&message) {
+                if !ok {
+                    return Err(CliExit::error(format!("client: rendezvous failed: {msg}")));
+                }
+                if msg.to_lowercase().contains("waiting") {
+                    if !meeting.told_waiting {
+                        meeting.told_waiting = true;
+                        say("client: waiting for the service to join the rendezvous ...");
+                    }
+                } else if !meeting.joined {
+                    meeting.joined = true;
+                    say(&format!("client: rendezvous joined ({msg}) -- waiting for the service's session key ..."));
+                }
+                return Ok(None);
+            }
+            // Anything else that is not an authentic handshake is skipped: the
+            // service's first data can overtake a lost one. Nothing unauthenticated
+            // is ever accepted.
+            let checked = decode_rendezvous_data(&message).map_err(|e| e.to_string()).and_then(|payload| {
+                // Reject the old bare-32-byte-key handshake outright rather than
+                // accepting it -- a rendezvous point that never involves the real
+                // service can send exactly that, and (before this fix) fully
+                // impersonate the service to the client. `decode_rendezvous_handshake`
+                // requires the MAC-authenticated v2 shape (ALLIUM-H6).
+                let (service_ephemeral_pub, received_mac) = decode_rendezvous_handshake(&payload).map_err(|e| e.to_string())?;
+                verify_rendezvous_mac(
+                    &auth_key,
+                    &client_ephemeral_pub,
+                    &service_ephemeral_pub,
+                    &descriptor.encryption_public,
+                    &cookie,
+                    &rp_descriptor.identity_public,
+                    &received_mac,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(service_ephemeral_pub)
+            });
+            match checked {
+                Ok(service_ephemeral_pub) => Ok(Some((service_ephemeral_pub, message))),
+                Err(e) => {
+                    meeting.refused_handshake = Some(e);
+                    Ok(None)
+                }
+            }
+        },
+    )?;
+    let Some((service_ephemeral_pub, handshake_message)) = answer else {
+        let why = match meeting.refused_handshake {
+            Some(e) => format!("no authentic session key from the service ({e})"),
+            None => "no reply within timeout".to_string(),
+        };
+        return Err(CliExit::error(format!("client: {why}")));
+    };
+    let reassembler = meeting.reassembler;
     let shared = client_ephemeral.diffie_hellman(&PublicKey::from(service_ephemeral_pub));
     if !shared.was_contributory() {
         return Err(CliExit::error(
@@ -631,7 +690,7 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     let session = HsSession::new(&key_c2s, &key_s2c, &cookie, false).map_err(|e| CliExit::error(format!("client: {e}")))?;
     say("client: session established -- end-to-end encrypted with the service, authenticated, and opaque even to the rendezvous point\n");
 
-    Ok(Arc::new(HsConnection { pipe: HsPipe::start(owned, session, reassembler) }))
+    Ok(Arc::new(HsConnection { pipe: HsPipe::start(owned, session, reassembler, Handshake::Acknowledge(handshake_message)) }))
 }
 
 /// Whether an HTTP/1.1 response buffer looks fully received: a real web

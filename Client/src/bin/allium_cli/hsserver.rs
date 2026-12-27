@@ -17,7 +17,7 @@
 //! `run_service`'s `finally` block, which only tears down the long-lived
 //! intro circuits and the publish loop).
 
-use crate::hspipe::HsPipe;
+use crate::hspipe::{Handshake, HsPipe};
 use allium::hstunnel::Delivery;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -30,6 +30,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use allium::circuit::Addr;
+use allium::handshake::resend_until_answered;
 use allium::directory::{Directory, RelayDescriptor, ROLE_EXIT};
 use allium::hiddenservice::{
     derive_session_keys, encode_rendezvous_handshake, rendezvous_auth_key, rendezvous_mac, HiddenServiceDescriptor,
@@ -48,7 +49,7 @@ use allium::dirwire::{decode_hs3_publish_reply, encode_hs3_publish_request};
 
 use crate::dirclient::{build_generic_circuit_owned, dir_round_trip_over_circuit, fetch_relay_directory, resolve_entry_hops, usable_under_require_pq};
 use crate::helpers::{parse_addr, primary_authority, say, sleep_or_wake, split_trust_keys};
-use crate::hsclient::{hs_receive_message, hs_send_over_builder};
+use crate::hsclient::{hs_receive_within, hs_request, hs_send_over_builder};
 use crate::owned_circuit::OwnedCircuit;
 use crate::vanguards::{Chooser, OsChooser, Vanguards};
 
@@ -388,9 +389,8 @@ fn register_intro_point(
     // this same derived key in the descriptor) from learning which hidden
     // service it is serving.
     let (auth_public, message) = establish_intro_message(identity, &relay_descriptor.identity_public)?;
-    hs_send_over_builder(&owned, &message).map_err(|e| e.to_string())?;
     let mut reassembler = HsReassembler::new(64);
-    let reply = hs_receive_message(&owned, &mut reassembler, args.timeout.unwrap_or(5.0)).map_err(|e| e.to_string())?;
+    let reply = hs_request(&owned, &mut reassembler, &message, args.timeout.unwrap_or(5.0)).map_err(|e| e.to_string())?;
     let (ok, msg) = decode_establish_intro_reply(&reply).map_err(|e| e.to_string())?;
     if !ok {
         return Err(format!("introduction point {}:{} refused: {msg}", relay_descriptor.host, relay_descriptor.port));
@@ -943,46 +943,35 @@ fn serve_rendezvous(
             return;
         }
     };
-    if let Err(e) = hs_send_over_builder(&owned, &join) {
-        say(&format!("service: rendezvous handling failed: {e}"));
-        return;
-    }
-    let joined = match hs_receive_message(&owned, &mut reassembler, timeout) {
-        Ok(j) => j,
+    // Sent again until the other side is there: the join or either answer to it can
+    // be lost, and the rendezvous point answers a repeat.
+    let patience = Duration::from_secs_f64(peer_wait_for(&slots) + timeout);
+    let joined = resend_until_answered(
+        &mut reassembler,
+        patience,
+        timeout_dur,
+        |_| hs_send_over_builder(&owned, &join).map_err(|e| e.to_string()),
+        |reassembler, left| {
+            let Some(message) = hs_receive_within(&owned, reassembler, left).map_err(|e| e.to_string())? else { return Ok(None) };
+            let (ok, msg) = decode_rendezvous_joined(&message).map_err(|e| e.to_string())?;
+            if !ok {
+                return Err(format!("rendezvous point refused the join: {msg}"));
+            }
+            // Which side's RENDEZVOUS_JOIN reaches the rendezvous point first is a
+            // race, so "waiting" is not the final answer.
+            Ok((!msg.to_lowercase().contains("waiting")).then_some(()))
+        },
+    );
+    match joined {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            say("service: rendezvous handling failed: no reply within timeout");
+            return;
+        }
         Err(e) => {
             say(&format!("service: rendezvous handling failed: {e}"));
             return;
         }
-    };
-    let (mut ok, mut msg) = match decode_rendezvous_joined(&joined) {
-        Ok(v) => v,
-        Err(e) => {
-            say(&format!("service: rendezvous handling failed: {e}"));
-            return;
-        }
-    };
-    // Which side's RENDEZVOUS_JOIN reaches the rendezvous point first is a
-    // race -- see the Python original's long comment. An initial "waiting"
-    // is not the final answer here either.
-    if ok && msg.to_lowercase().contains("waiting") {
-        let joined = match hs_receive_message(&owned, &mut reassembler, peer_wait_for(&slots)) {
-            Ok(j) => j,
-            Err(e) => {
-                say(&format!("service: rendezvous handling failed: {e}"));
-                return;
-            }
-        };
-        (ok, msg) = match decode_rendezvous_joined(&joined) {
-            Ok(v) => v,
-            Err(e) => {
-                say(&format!("service: rendezvous handling failed: {e}"));
-                return;
-            }
-        };
-    }
-    if !ok {
-        say(&format!("service: rendezvous point refused the join: {msg}"));
-        return;
     }
 
     // The bare ephemeral key this used to send let the rendezvous point
@@ -1066,7 +1055,7 @@ fn serve_rendezvous(
     let writer = local_stream;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let pipe = Arc::new(HsPipe::start(owned, session, HsReassembler::new(64)));
+    let pipe = Arc::new(HsPipe::start(owned, session, HsReassembler::new(64), Handshake::Announce(handshake)));
 
     let to_session = {
         let (sender, closer) = (Arc::clone(&pipe), Arc::clone(&pipe));

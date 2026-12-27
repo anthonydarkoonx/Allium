@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use crate::cell::{Cell, CellError, Command, PAYLOAD_SIZE};
 use crate::createfrag::{fragment_extend_payload, CreateFragError};
 use crate::handshake::{
-    HandshakeClient, HandshakeError, HandshakeKeys, IDENTITY_KEY_SIZE,
+    resend_until_answered, HandshakeClient, HandshakeError, HandshakeKeys, IDENTITY_KEY_SIZE,
 };
 use crate::layer::{Kind, LayerHeader};
 use crate::onion::{
@@ -69,30 +69,11 @@ pub type Addr = (String, u16);
 /// lossy path should pass a positive value.
 pub const DEFAULT_RETRIES: u32 = 0;
 
-/// Base of the exponential backoff between handshake attempts, in seconds.
-/// The wait after attempt *n* is `base * 2**(n-1)` (so base, 2*base,
-/// 4*base, ...), capped, and multiplied by a random jitter factor to avoid
-/// synchronising retries across many clients.
-pub const RETRY_BACKOFF_BASE: f64 = 0.5;
-
-/// Largest jitter multiple applied to the backoff, so the real sleep is
-/// uniform in `[1.0, 1.0 + RETRY_JITTER_FRACTION]` times the computed
-/// backoff. Jitter is load-bearing for a transport that must not reveal
-/// timing; without it, many clients that all lost a packet at once would
-/// retry in lockstep.
-pub const RETRY_JITTER_FRACTION: f64 = 0.2;
-
-/// Hard ceiling on any single backoff sleep, in seconds. A relay that is
-/// simply down should be abandoned quickly in a test; a real deployment
-/// would raise it.
-pub const RETRY_BACKOFF_MAX: f64 = 4.0;
-
 /// Largest uniform send-side delay, in seconds, applied to each cell when
-/// jitter is enabled. This is a *timing-attack* defence, distinct from the
-/// backoff jitter above: it decorrelates the moment a cell enters the
-/// network from the moment the application produced it, so an observer
-/// cannot use inter-packet timing to fingerprint behaviour. `0` disables
-/// it.
+/// jitter is enabled. This is a *timing-attack* defence: it decorrelates the
+/// moment a cell enters the network from the moment the application produced
+/// it, so an observer cannot use inter-packet timing to fingerprint
+/// behaviour. `0` disables it.
 ///
 /// On by default: 50ms is small enough not to be noticeable on an
 /// interactive session but enough to blur single-cell timing; pass
@@ -104,7 +85,7 @@ pub const DEFAULT_SEND_JITTER: f64 = 0.05;
 /// circuit.
 pub const MAX_SEND_JITTER: f64 = 2.0;
 
-// `jitter_delay` and `retry_sleep_seconds` exist specifically to
+// `jitter_delay` exists specifically to
 // decorrelate wire-visible timing from the moment the application acted,
 // which is a defence against
 // a *timing* adversary. A non-cryptographic PRNG would be the wrong tool
@@ -144,26 +125,6 @@ pub fn jitter_delay(seconds: f64) -> f64 {
         return 0.0;
     }
     uniform(0.0, seconds.min(MAX_SEND_JITTER))
-}
-
-/// Backoff sleep after a failed attempt, with jitter.
-///
-/// `attempt` is 1 for the wait before the *second* try, 2 for the third,
-/// and so on. Returns `0.0` for `attempt <= 1` (the caller should not
-/// sleep at all before a second try is even warranted). The value is
-/// `base * 2**(attempt-2)`, capped at [`RETRY_BACKOFF_MAX`], then scaled by
-/// a uniform `[1, 1 + jitter]` factor.
-///
-/// A free function (rather than a method) so tests can call it directly
-/// and so the timing policy stays in exactly one place.
-pub fn retry_sleep_seconds(attempt: u32) -> f64 {
-    if attempt <= 1 {
-        return 0.0;
-    }
-    let raw = RETRY_BACKOFF_BASE * 2f64.powi(attempt as i32 - 2);
-    let raw = raw.min(RETRY_BACKOFF_MAX);
-    let jitter = 1.0 + uniform(0.0, RETRY_JITTER_FRACTION);
-    raw * jitter
 }
 
 fn random_circuit_id() -> u32 {
@@ -389,6 +350,9 @@ pub struct CircuitBuilder<'a> {
     pub addrs: Vec<Addr>,
     pub names: Vec<String>,
     pub keys: Vec<HandshakeKeys>,
+    /// The CREATED body each hop beyond the guard answered with (empty for the guard), by
+    /// which a second copy of an earlier EXTENDED reply is recognised.
+    created_bodies: Vec<Vec<u8>>,
     /// Monotonic counter, one fresh value per cell this builder ever
     /// seals (each EXTEND request and every payload sent via
     /// [`CircuitBuilder::encrypt`]). Every hop but the guard gets its
@@ -440,6 +404,7 @@ impl<'a> CircuitBuilder<'a> {
             addrs: Vec::new(),
             names: Vec::new(),
             keys: Vec::new(),
+            created_bodies: Vec::new(),
             seq_counter: 0,
         })
     }
@@ -478,8 +443,9 @@ impl<'a> CircuitBuilder<'a> {
     ///
     /// `retries` (how many extra attempts to make after a timeout)
     /// defaults to the builder-wide [`CircuitBuilder::retries`] when
-    /// `None`. Only a timeout retries; a rejection or authentication
-    /// failure raises immediately. Each retry uses a fresh ephemeral key.
+    /// `None`. One CREATE is built and sent again, unchanged, until it is
+    /// answered or all the attempts' time has passed; a rejection or
+    /// authentication failure raises immediately.
     ///
     /// # Errors
     /// Returns [`CircuitError::Build`] if a hop has already been added.
@@ -509,39 +475,23 @@ impl<'a> CircuitBuilder<'a> {
         let retries = retries.unwrap_or(self.retries);
         let total = retries + 1;
 
-        for attempt in 1..=total {
-            if attempt > 1 {
-                std::thread::sleep(Duration::from_secs_f64(retry_sleep_seconds(attempt)));
+        // One CREATE, resent until answered, for as long as all the attempts together.
+        let mut client = self.client_for(name, kem_public)?;
+        match client.handshake_within(&self.sock, resolved, cid, 1, self.timeout * total) {
+            Ok(keys) => {
+                self.guard_addr = Some(resolved);
+                self.hops.push(keys.to_onion_crypto(name, 0)?);
+                self.addrs.push(addr);
+                self.names.push(name.to_string());
+                self.keys.push(keys.clone());
+                self.created_bodies.push(Vec::new());
+                Ok(keys)
             }
-            // A fresh client per attempt: the handshake mints a new
-            // ephemeral X25519 key each time, so a retried CREATE is a
-            // new request (never a replay) and never reuses a key under
-            // the same circuit id.
-            let mut client = self.client_for(name, kem_public.clone())?;
-            match client.handshake(&self.sock, resolved, cid, 1) {
-                Ok(keys) => {
-                    self.guard_addr = Some(resolved);
-                    self.hops.push(keys.to_onion_crypto(name, 0)?);
-                    self.addrs.push(addr);
-                    self.names.push(name.to_string());
-                    self.keys.push(keys.clone());
-                    return Ok(keys);
-                }
-                Err(HandshakeError::Timeout(msg)) => {
-                    if attempt == total {
-                        if retries == 0 {
-                            return Err(CircuitError::Handshake(HandshakeError::Timeout(msg)));
-                        }
-                        return Err(CircuitError::AttemptsExhausted(format!(
-                            "guard handshake with {name:?} ({addr:?}) timed out on all {total} attempt(s): {msg}"
-                        )));
-                    }
-                    continue;
-                }
-                Err(e) => return Err(CircuitError::Handshake(e)),
-            }
+            Err(HandshakeError::Timeout(msg)) if retries > 0 => Err(CircuitError::AttemptsExhausted(format!(
+                "guard handshake with {name:?} ({addr:?}) timed out on all {total} attempt(s): {msg}"
+            ))),
+            Err(e) => Err(CircuitError::Handshake(e)),
         }
-        unreachable!("loop always returns or errors before exhausting attempts")
     }
 
     /// Extend the circuit by one hop, via the hops already established.
@@ -559,10 +509,9 @@ impl<'a> CircuitBuilder<'a> {
     /// `retries` (how many extra attempts after a timeout) defaults to
     /// the builder-wide default when `None`. Only a timeout triggers a
     /// retry: a rejection, verification failure, or authentication
-    /// failure is raised immediately. Each retry uses a *fresh* ephemeral
-    /// X25519 key, so a retried CREATE is never mistaken by a relay for a
-    /// replay. Backoff between attempts is exponential with jitter; see
-    /// [`retry_sleep_seconds`].
+    /// failure is raised immediately. The request is built once and resent
+    /// unchanged until it is answered or all the attempts' time has passed,
+    /// so it does not matter whether the request or the reply was lost.
     ///
     /// # Errors
     /// Returns [`CircuitError::Build`] if [`CircuitBuilder::add_hop`] has
@@ -588,42 +537,27 @@ impl<'a> CircuitBuilder<'a> {
         let retries = retries.unwrap_or(self.retries);
         let total = retries + 1;
 
-        for attempt in 1..=total {
-            if attempt > 1 {
-                std::thread::sleep(Duration::from_secs_f64(retry_sleep_seconds(attempt)));
-            }
-            match self.extend_once(name, &addr, timeout, kem_public.clone()) {
-                Ok(keys) => return Ok(keys),
-                Err(CircuitError::ExtendTimeout(msg)) => {
-                    if attempt == total {
-                        if retries == 0 {
-                            return Err(CircuitError::ExtendTimeout(msg));
-                        }
-                        return Err(CircuitError::AttemptsExhausted(format!(
-                            "extend to hop {name:?} ({addr:?}) timed out on all {total} attempt(s): {msg}"
-                        )));
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+        match self.extend_once(name, &addr, timeout, timeout * total, kem_public) {
+            Err(CircuitError::ExtendTimeout(msg)) if retries > 0 => Err(CircuitError::AttemptsExhausted(format!(
+                "extend to hop {name:?} ({addr:?}) timed out on all {total} attempt(s): {msg}"
+            ))),
+            other => other,
         }
-        unreachable!("loop always returns or errors before exhausting attempts")
     }
 
-    /// One single EXTEND attempt: build the request, wait, and verify it.
+    /// The body of [`CircuitBuilder::extend`]: build the request, send it until it is
+    /// answered, and verify the answer.
     ///
-    /// The body of [`CircuitBuilder::extend`], factored out so the retry
-    /// loop can call it repeatedly. Each invocation mints a fresh
-    /// ephemeral client key and a fresh circuit id, both of which are
-    /// required for a retry to be safe: a byte-identical repeated CREATE
-    /// would be dropped by the relay's handshake replay guard, and
-    /// reusing the same key across a retry would be a nonce-reuse hazard.
+    /// Each call mints a new ephemeral key and circuit id. Within one call the CREATE is
+    /// built once and resent unchanged, inside a new onion layer each time: the extending
+    /// relay and the next hop both recognise the repeat and give the answer they already
+    /// have, where a different CREATE for this circuit would be refused.
     fn extend_once(
         &mut self,
         name: &str,
         addr: &Addr,
         timeout: Duration,
+        patience: Duration,
         kem_public: Option<Vec<u8>>,
     ) -> Result<HandshakeKeys, CircuitError> {
         // See add_hop()'s matching comment: no `| 1` parity mask here
@@ -647,18 +581,32 @@ impl<'a> CircuitBuilder<'a> {
         let circuit_id = self.circuit_id.expect("add_hop() already checked to have run");
         let guard_addr = self.guard_addr.expect("add_hop() already checked to have run");
 
-        for piece in &pieces {
-            let seq = self.next_seq();
-            let onion = OnionCrypto::encrypt_onion(piece, &mut self.hops, &route, seq, true, false, None, Some(Kind::EXTEND), None)?;
-            let request = seal_into_cell(&onion, circuit_id, Some(Command::Data))?;
-            self.sock.send_to(&request.pack(), guard_addr).map_err(|e| CircuitError::Io(e.to_string()))?;
-        }
-
-        // M3: only ever a datagram that actually came from the guard --
-        // see `recv_from`.
-        let datagram = recv_from(&self.sock, guard_addr, timeout).map_err(|e| {
-            CircuitError::ExtendTimeout(format!("no EXTENDED reply for hop {name:?} ({addr:?}) within {timeout:?}: {e}"))
-        })?;
+        let answer = resend_until_answered(
+            self,
+            patience,
+            timeout,
+            |builder| {
+                for piece in &pieces {
+                    let seq = builder.next_seq();
+                    let onion = OnionCrypto::encrypt_onion(piece, &mut builder.hops, &route, seq, true, false, None, Some(Kind::EXTEND), None)?;
+                    let request = seal_into_cell(&onion, circuit_id, Some(Command::Data))?;
+                    builder.sock.send_to(&request.pack(), guard_addr).map_err(|e| CircuitError::Io(e.to_string()))?;
+                }
+                Ok::<(), CircuitError>(())
+            },
+            |builder, left| {
+                // M3: only ever a datagram that actually came from the guard --
+                // see `recv_from`.
+                match recv_from(&builder.sock, guard_addr, left) {
+                    Ok(datagram) => Ok((!builder.is_late_reply(&datagram, circuit_id)).then_some(datagram)),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+                    Err(e) => Err(CircuitError::Io(e.to_string())),
+                }
+            },
+        )?;
+        let Some(datagram) = answer else {
+            return Err(CircuitError::ExtendTimeout(format!("no EXTENDED reply for hop {name:?} ({addr:?}) within {patience:?}")));
+        };
 
         let reply = Cell::unpack(&datagram, true).map_err(|e| CircuitError::ExtendRejected(format!("malformed EXTENDED datagram: {e}")))?;
         if reply.command != Command::Extended {
@@ -698,11 +646,42 @@ impl<'a> CircuitBuilder<'a> {
             .complete_cell(&created_cell, Some(new_circuit_id))
             .map_err(|e| CircuitError::ExtendRejected(format!("hop {name:?} ({addr:?}) failed handshake verification: {e}")))?;
 
+        self.created_bodies.push(created_cell.payload.clone());
         self.hops.push(keys.to_onion_crypto(name, self.hops.len())?);
         self.addrs.push(addr.clone());
         self.names.push(name.to_string());
         self.keys.push(keys.clone());
         Ok(keys)
+    }
+
+    /// Whether `datagram` is a second copy of a reply already dealt with: a request that was
+    /// sent again can be answered twice.
+    fn is_late_reply(&self, datagram: &[u8], circuit_id: u32) -> bool {
+        let Ok(cell) = Cell::unpack(datagram, true) else { return false };
+        if cell.circuit_id != circuit_id {
+            return false;
+        }
+        match cell.command {
+            // The guard's own answer: it is in place once there is anything to extend.
+            Command::Created | Command::CreateChallenge => true,
+            Command::Extended => {
+                // An earlier hop's EXTENDED has fewer layers than this one. Peel until the
+                // CREATED body of a hop already built shows.
+                let mut current = onion_from_cell(&cell, 0);
+                for (index, hop) in self.hops.iter().enumerate() {
+                    let Ok((inner, _)) = hop.peel_layer(&current) else { return false };
+                    current = inner;
+                    if let Some(built) = self.created_bodies.get(index + 1) {
+                        let shared = built.len().min(current.len());
+                        if shared > 0 && built[..shared] == current[..shared] {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     // -- using the finished circuit ----------------------------------------
@@ -832,8 +811,17 @@ impl<'a> CircuitBuilder<'a> {
         let timeout = timeout.unwrap_or(self.timeout);
         let guard_addr = self.guard_addr.expect("hops established implies guard_addr is set");
         // M3: only ever a datagram that actually came from the guard.
-        let datagram = recv_from(&self.sock, guard_addr, timeout).map_err(|e| CircuitError::Io(e.to_string()))?;
-        let cell = Cell::unpack(&datagram, true)?;
+        let deadline = Instant::now() + timeout;
+        let cell = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let datagram = recv_from(&self.sock, guard_addr, left).map_err(|e| CircuitError::Io(e.to_string()))?;
+            let cell = Cell::unpack(&datagram, true)?;
+            // A handshake request that was resent can be answered twice; the second answer
+            // is not traffic on the finished circuit.
+            if !matches!(cell.command, Command::Created | Command::Extended | Command::CreateChallenge) {
+                break cell;
+            }
+        };
         // Security audit fix (finding L6): `extend_once` already checks
         // this for an EXTENDED reply; `receive()` never did, for any
         // other reply. Low risk today (each circuit uses its own
@@ -939,28 +927,6 @@ mod tests {
     }
 
     // -- pure math ----------------------------------------------------------
-
-    #[test]
-    fn retry_sleep_seconds_is_zero_for_first_attempt() {
-        assert_eq!(retry_sleep_seconds(0), 0.0);
-        assert_eq!(retry_sleep_seconds(1), 0.0);
-    }
-
-    #[test]
-    fn retry_sleep_seconds_grows_exponentially_and_caps() {
-        for _ in 0..200 {
-            let a2 = retry_sleep_seconds(2);
-            assert!(a2 >= RETRY_BACKOFF_BASE && a2 <= RETRY_BACKOFF_BASE * (1.0 + RETRY_JITTER_FRACTION));
-            let a3 = retry_sleep_seconds(3);
-            let raw3 = RETRY_BACKOFF_BASE * 2.0;
-            assert!(a3 >= raw3 && a3 <= raw3 * (1.0 + RETRY_JITTER_FRACTION));
-        }
-        // Large attempts hit the hard ceiling.
-        for _ in 0..50 {
-            let big = retry_sleep_seconds(20);
-            assert!(big >= RETRY_BACKOFF_MAX && big <= RETRY_BACKOFF_MAX * (1.0 + RETRY_JITTER_FRACTION));
-        }
-    }
 
     #[test]
     fn jitter_delay_is_zero_for_non_positive_seconds() {
