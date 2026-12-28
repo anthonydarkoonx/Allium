@@ -697,14 +697,23 @@ pub fn connect_hidden_service(args: &Args, address_text: &str) -> Result<Arc<dyn
     Ok(Arc::new(HsConnection { pipe: HsPipe::start(owned, session, reassembler, Handshake::Acknowledge(handshake_message)) }))
 }
 
-/// Whether an HTTP/1.1 response buffer looks fully received: a real web
-/// server sets its own `Content-Length`, so a one-shot fetch can stop the
-/// instant that many body bytes have arrived rather than waiting out an
-/// idle timeout on every request. Falls back to `false` (keep reading) if
-/// a response is missing the header.
-fn http_response_complete(buf: &[u8]) -> bool {
+/// How much of an HTTP response has arrived, going by its own headers.
+#[derive(Debug, PartialEq)]
+enum HttpArrival {
+    /// The end of the headers has not arrived.
+    NoHeaders,
+    /// No usable `Content-Length`: only the service closing the session ends it.
+    LengthUnstated,
+    /// Less body than `Content-Length` announces.
+    Short,
+    Complete,
+}
+
+/// A real web server sets its own `Content-Length`, so a one-shot fetch can
+/// stop the instant that many body bytes have arrived.
+fn http_arrival(buf: &[u8]) -> HttpArrival {
     let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
+        return HttpArrival::NoHeaders;
     };
     let body = &buf[header_end + 4..];
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
@@ -712,13 +721,67 @@ fn http_response_complete(buf: &[u8]) -> bool {
         if let Some((key, value)) = line.split_once(':') {
             if key.trim().eq_ignore_ascii_case("content-length") {
                 return match value.trim().parse::<usize>() {
-                    Ok(expected) => body.len() >= expected,
-                    Err(_) => false,
+                    Ok(expected) if body.len() >= expected => HttpArrival::Complete,
+                    Ok(_) => HttpArrival::Short,
+                    Err(_) => HttpArrival::LengthUnstated,
                 };
             }
         }
     }
-    false
+    HttpArrival::LengthUnstated
+}
+
+/// The largest response `--fetch-onion` holds. It is kept in memory until it is
+/// whole, and the service decides how much to send.
+const MAX_FETCHED_BYTES: usize = 64 << 20;
+
+/// Read one HTTP response from the tunnel. `receive` is
+/// [`HiddenServiceConnection::receive`]: `Ok(None)` means only that nothing has
+/// arrived yet, and `UnexpectedEof` that the service closed the session.
+///
+/// Gives up after `patience` with nothing new or past `limit` bytes, and never returns part of a
+/// response as if it were all of it: a lost cell leaves a gap of seconds while
+/// it is resent.
+fn read_http_response(
+    mut receive: impl FnMut(Duration) -> io::Result<Option<Vec<u8>>>,
+    patience: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut response: Vec<u8> = Vec::new();
+    let mut last_arrival = Instant::now();
+    loop {
+        if http_arrival(&response) == HttpArrival::Complete {
+            return Ok(response);
+        }
+        let left = patience.saturating_sub(last_arrival.elapsed());
+        if left.is_zero() {
+            return Err(format!(
+                "the response is incomplete: {} bytes arrived, then nothing for {} s",
+                response.len(),
+                patience.as_secs()
+            ));
+        }
+        match receive(left) {
+            Ok(Some(chunk)) if !chunk.is_empty() => {
+                response.extend_from_slice(&chunk);
+                if response.len() > limit {
+                    return Err(format!("the response is larger than {limit} bytes; fetch it through the SOCKS proxy instead"));
+                }
+                last_arrival = Instant::now();
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return match http_arrival(&response) {
+                    HttpArrival::LengthUnstated | HttpArrival::Complete => Ok(response),
+                    HttpArrival::NoHeaders | HttpArrival::Short => Err(format!(
+                        "the response is incomplete: the service closed the session after {} bytes",
+                        response.len()
+                    )),
+                };
+            }
+            Err(e) => return Err(format!("the response is incomplete: the session failed after {} bytes ({e})", response.len())),
+        }
+    }
 }
 
 /// `client --fetch-onion ADDRESS`: one HTTP GET through the full
@@ -736,22 +799,10 @@ fn run_fetch_onion_body(connection: &Arc<dyn HiddenServiceConnection>, args: &Ar
     connection.send(&request).map_err(|e| CliExit::error(format!("client: {e}")))?;
     say("client: request sent, waiting for the response ...");
 
-    let mut response: Vec<u8> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs_f64((args.timeout.unwrap_or(5.0) * 4.0).max(15.0));
-    while Instant::now() < deadline {
-        match connection.receive(Duration::from_secs_f64(2.0)) {
-            Ok(Some(chunk)) => {
-                if chunk.is_empty() {
-                    break;
-                }
-                response.extend_from_slice(&chunk);
-                if http_response_complete(&response) {
-                    break;
-                }
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
+    // How long to sit through silence, not a limit on the whole response.
+    let patience = Duration::from_secs_f64((args.timeout.unwrap_or(5.0) * 4.0).max(15.0));
+    let response = read_http_response(|wait| connection.receive(wait), patience, MAX_FETCHED_BYTES)
+        .map_err(|why| CliExit::error(format!("client: {why}")))?;
 
     say(&"=".repeat(68));
     say(&format!("HIDDEN-SERVICE RESPONSE ({} bytes):", response.len()));
@@ -1187,5 +1238,98 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempts, 1);
+    }
+
+    const HEAD: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\n";
+
+    /// What the tunnel does, one entry per call to `receive`.
+    enum Step {
+        /// Bytes arrive, after this long.
+        Data(&'static [u8], Duration),
+        /// Nothing yet: a cell is waiting to be resent.
+        Quiet,
+        Closed,
+        Failed,
+    }
+
+    /// Read a response from a tunnel that does `steps` and then stays quiet.
+    fn read_steps(steps: Vec<Step>, patience: Duration) -> Result<Vec<u8>, String> {
+        let mut steps = steps.into_iter();
+        read_http_response(
+            |wait| match steps.next() {
+                Some(Step::Data(bytes, after)) => {
+                    std::thread::sleep(after);
+                    Ok(Some(bytes.to_vec()))
+                }
+                Some(Step::Quiet) => Ok(None),
+                Some(Step::Closed) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed")),
+                Some(Step::Failed) => Err(io::Error::new(io::ErrorKind::InvalidData, "tunnel gone")),
+                None => {
+                    std::thread::sleep(wait);
+                    Ok(None)
+                }
+            },
+            patience,
+            SMALL,
+        )
+    }
+
+    const SMALL: usize = 1024;
+
+    const NOW: Duration = Duration::ZERO;
+    const LONG: Duration = Duration::from_secs(30);
+    const BRIEF: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_response_that_pauses_is_waited_for() {
+        let steps = vec![Step::Quiet, Step::Data(HEAD, NOW), Step::Quiet, Step::Data(b"01234", NOW), Step::Quiet, Step::Data(b"56789", NOW)];
+        assert_eq!(read_steps(steps, LONG), Ok([HEAD, b"0123456789"].concat()));
+    }
+
+    #[test]
+    fn the_patience_is_for_silence_and_not_for_the_whole_response() {
+        let gap = Duration::from_millis(300);
+        let mut steps = vec![Step::Data(HEAD, gap)];
+        steps.extend([b"01", b"23", b"45", b"67", b"89"].map(|part| Step::Data(part, gap)));
+        assert_eq!(read_steps(steps, Duration::from_secs(1)), Ok([HEAD, b"0123456789"].concat()));
+    }
+
+    #[test]
+    fn a_response_that_never_comes_is_an_error() {
+        let why = read_steps(vec![], BRIEF).unwrap_err();
+        assert!(why.contains("0 bytes arrived"), "{why}");
+    }
+
+    #[test]
+    fn a_cut_off_response_is_an_error() {
+        for end in [None, Some(Step::Closed), Some(Step::Failed)] {
+            let mut steps = vec![Step::Data(HEAD, NOW), Step::Data(b"01234", NOW)];
+            steps.extend(end);
+            let why = read_steps(steps, BRIEF).unwrap_err();
+            assert!(why.contains("incomplete"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_close_before_the_headers_end_is_an_error() {
+        assert!(read_steps(vec![Step::Closed], LONG).is_err());
+        assert!(read_steps(vec![Step::Data(b"HTTP/1.0 200 OK\r\n", NOW), Step::Closed], LONG).is_err());
+    }
+
+    #[test]
+    fn a_response_over_the_limit_is_an_error() {
+        // A service that never stops sending must not fill the client's memory.
+        let steps = (0..=SMALL / 100).map(|_| Step::Data(&[b'x'; 100], NOW)).collect();
+        let why = read_steps(steps, LONG).unwrap_err();
+        assert!(why.contains("larger than"), "{why}");
+    }
+
+    #[test]
+    fn a_response_of_unstated_length_ends_when_the_service_closes() {
+        let head: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n";
+        let steps = vec![Step::Data(head, NOW), Step::Quiet, Step::Data(b"body", NOW), Step::Closed];
+        assert_eq!(read_steps(steps, LONG), Ok([head, b"body"].concat()));
+        // Without the close there is no telling whether more was to come.
+        assert!(read_steps(vec![Step::Data(head, NOW), Step::Data(b"body", NOW)], BRIEF).is_err());
     }
 }

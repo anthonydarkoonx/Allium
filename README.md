@@ -75,7 +75,9 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 
 ## Current limits
 
-- **Hidden services are slow, and connecting often fails on a lossy network.** Lost data is resent, but the steps that set up a connection are not retried one by one.
+- **Hidden services are slow** (about 30 to 40 KB/s).
+- **A lossy network can still defeat a connection.** Lost data and setup requests are resent, but each step has a time limit, and sometimes a connection, or a hidden service's start, fails.
+- **Keep clocks synchronised.** A client or relay more than 2 minutes behind the authority, or about 12 minutes ahead, is refused the relay list, and one that is behind by less rejects the most recently published relays.
 - **Not everything is post-quantum.** The hop to the directory authority is always classical, including for hidden-service descriptor lookups and publishes.
 - **No proof of work** on hidden-service publishes or introductions.
 - **Upgrade relays and the authority together with the client** to get the behaviour described here. A relay running older code publishes no ML-KEM key.
@@ -100,7 +102,7 @@ Each crate also has a dependency-free fuzz test of every wire decoder (`tests/fu
 
 ## Security
 
-Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists each finding from the internal review (`docs/audit/11.20-report.md` and its companions) with its verified status in this release, and what is still open.
+Memory safety is not the same as security, and Allium has had no outside cryptographic review. It protects against a single relay seeing both ends of a connection; it does **not** protect against an observer who can watch both ends, and a network of a few relays run by one person offers little anonymity. An open authority (`--allow-open-authority`) accepts any relay and is for demos only. [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists each finding from the internal review (`docs/audit/11.20-report.md` and its companions) with its status and when it was last checked, and what is still open.
 
 ## Repository layout
 

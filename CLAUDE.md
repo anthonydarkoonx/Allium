@@ -13,7 +13,7 @@ This is the owner's own project. Nobody else runs it, and the only deployment is
 Versions run `v12.00`, `v12.01`, `v12.02` and so on. The crates use semver, which has no leading zero: `v12.01` is `12.1.0`.
 
 1. Set the version in all five `Cargo.toml` files, then run `cargo update --workspace --offline` in `Client/`, `Relays/` and `Authority/`.
-2. Update the version in the headings of `DOCUMENTATION.md` and `SECURITY-STATUS.md`, and the test counts in `DOCUMENTATION.md`.
+2. Update `README.md`, `DOCUMENTATION.md` and `SECURITY-STATUS.md`: what the change affects, the version they state and the test counts.
 3. Run the three end-to-end scripts (`e2e-loopback.sh`, `e2e-guard-history.sh`, `e2e-hs-publish-load.sh`). CI does not run them.
 4. Commit, push, and wait for CI to pass on that commit.
 5. Tag it, then `gh release create vX.YY --verify-tag --latest`.
@@ -24,6 +24,7 @@ Release notes say what changed, what users must do when upgrading, what was test
 ## Working rules
 
 - **Update the tests with every major change:** add or change tests so they cover what changed, and say where that wasn't possible.
+- **Update `README.md`, `DOCUMENTATION.md` and `SECURITY-STATUS.md` on every major change.** Read all three against the change, not only their headings, and fix whatever it makes out of date.
 - Ask before running tests, including the end-to-end scripts.
 - Commit, push and publish only when asked.
 - Report failed or skipped checks plainly.
@@ -32,4 +33,4 @@ Release notes say what changed, what users must do when upgrading, what was test
 
 - `Client/`, `Relays/` and `Authority/` are separate workspaces. `Relays/allium` and `Authority/allium` are separate copies of the library and differ from each other, and `Client/` is its own implementation. A protocol change has to be made wherever it applies.
 - Dependencies are vendored (`vendor/`, `vendor-server/`) and builds are offline. `./verify-vendor.sh` checks them.
-- Keep `SECURITY-STATUS.md` in step with the code: what is fixed and what is still open.
+- `SECURITY-STATUS.md` records what is fixed and what is still open.

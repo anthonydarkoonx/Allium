@@ -187,7 +187,8 @@ start service "$CLIENT_BIN" service "${common[@]}" --hidden-service-port "127.0.
 if wait_for "$W/service.log" "published descriptor for" 120; then
     ADDR="$(cat "$W/hs/hostname" 2>/dev/null)"
     OUT="$(timeout 150 "$CLIENT_BIN" client "${common[@]}" --timeout 8 --fetch-onion "$ADDR" --fetch-onion-path / 2>&1)"
-    if echo "$OUT" | grep -q "hello from the hidden service" && echo "$OUT" | grep -q "HTTP/1.0 200"; then
+    STATUS=$?
+    if [ "$STATUS" = 0 ] && echo "$OUT" | grep -q "hello from the hidden service" && echo "$OUT" | grep -q "HTTP/1.0 200"; then
         pass "hidden service: published, fetched, decrypted and answered through a rendezvous"
     else
         fail "hidden service: the page did not come back (see below)"; echo "$OUT" | tail -8 | cut -c1-200

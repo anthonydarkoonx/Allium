@@ -1,6 +1,6 @@
 # Allium documentation
 
-This is the operator and user guide for Allium v12.08. For a short overview and a five-minute start, see [`README.md`](README.md).
+This is the operator and user guide for Allium v12.09. For a short overview and a five-minute start, see [`README.md`](README.md).
 
 The guide was checked against the v11.43 source and binaries, and updated for later changes where they apply. Where a behaviour is a limitation or an open gap, it says so. Defaults quoted below are meant to be the ones in this release.
 
@@ -320,7 +320,7 @@ The client parses its own arguments; it has no `-h`. The `--config PATH` (or `-f
 | `--keepalive-interval SECONDS` | 90 | Keepalive so the circuit is not pruned while idle. `0` disables |
 | `--mtu N` | 256 | Payload fragment size for data sent into the circuit |
 | `--no-congestion` | off | Disable congestion control |
-| `--fetch-onion ADDR.allium` | none | Fetch one hidden-service page, print the response and exit |
+| `--fetch-onion ADDR.allium` | none | Fetch one hidden-service page, print the response and exit. Exits with status 1 if the whole response does not arrive |
 | `--fetch-onion-path PATH` | `/` | Path to request with `--fetch-onion` |
 | `--client-auth-key-file PATH` | none | This client's private authorization key (for restricted hidden services) |
 | `--print-client-auth-key` | off | Print this client's public authorization key and exit |
@@ -431,7 +431,7 @@ By default anyone who knows the address can connect. With client authorization, 
 ./allium client --authority … --trust-authority … --client-auth-key-file ~/.allium/client.key
 ```
 
-When you add keys, the service logs `encrypted for N authorized client(s)`. A client without the right key cannot reach the service (it gets an empty response).
+When you add keys, the service logs `encrypted for N authorized client(s)`. A client without the right key cannot reach the service: its client stops with an error.
 
 To fetch one page without running a proxy:
 
@@ -439,7 +439,7 @@ To fetch one page without running a proxy:
 ./allium client --authority … --trust-authority … --client-auth-key-file … --fetch-onion ADDR.allium --fetch-onion-path /
 ```
 
-This prints the HTTP response (headers and body) and exits.
+This prints the HTTP response (headers and body) and exits. It waits as long as data keeps arriving, and gives up after four times `--timeout` (at least 15 seconds) with nothing new. A response that did not arrive whole is not printed: the command says how far it got and exits with status 1. It holds at most 64 MiB; use the SOCKS proxy for anything larger.
 
 ---
 
@@ -633,7 +633,7 @@ The release includes `vendor/` and `vendor-server/`, so the build on the server 
 (cd Authority && cargo test --release)
 ```
 
-At v12.08 these run 698, 879 and 885 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
+At v12.09 these run 705, 879 and 885 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
 
 ### 10.2 Fuzz test
 
@@ -708,7 +708,7 @@ What it does not give you:
 - **Anonymity depends on network size.** A handful of relays run by one person offers almost none.
 - **An open authority is not secure.** `--allow-open-authority` lets any relay register.
 - **Operational leaks are yours to avoid.** Applications can reveal who you are on their own (cookies, logins, DNS if you do not use hostname mode, browser fingerprints).
-- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open: no proof of work on hidden-service publishes, and exit relays that cannot use more than one worker. The original reports are `docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md` and `docs/audit/11.38-hs-quota-report.md`.
+- **Known open issues.** [`SECURITY-STATUS.md`](SECURITY-STATUS.md) lists all 17 findings from the internal review with their status in this release, and the items still open, among them no proof of work on hidden-service publishes, and exit relays that cannot use more than one worker. The original reports are `docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md` and `docs/audit/11.38-hs-quota-report.md`.
 - **Cryptography is unaudited.** The primitives come from the RustCrypto family and the post-quantum KEM from the in-tree `mlkem` module, but how they are combined has had no external review.
 
 Report security problems privately to the repository owner.
@@ -731,7 +731,8 @@ Report security problems privately to the repository owner.
 | `descriptor for … is outside its validity window`, or `0 verified and live` | A clock is wrong: this machine's or the relay's. A client that is behind rejects newly published relays, and the authority refuses the descriptor of a relay whose clock is far off. Synchronise the clocks |
 | Client port already in use | Another client is on `--socks-port`; pick a different one |
 | `either all of --guard/--middle/--exit, or --authority, is required` | Give a full manual route or an authority |
-| Hidden service gives an empty response | The service is down or republishing; or the service is client-authorized and you have no (or the wrong) `--client-auth-key-file` |
+| A hidden service cannot be reached | The service is down or republishing; or the service is client-authorized and you have no (or the wrong) `--client-auth-key-file` |
+| `--fetch-onion` says `the response is incomplete` | The rest of the response did not arrive. Try again; a larger `--timeout` waits longer. If it keeps happening, check the service's local web server and its log |
 | DNS leaks | Your application resolved a name locally. Use `--socks5-hostname` / proxy-DNS mode |
 
 Check each node's log first: it explains most start-up problems in plain text.
