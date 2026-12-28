@@ -833,9 +833,9 @@ impl Directory {
     /// `descriptor`'s address-block grouping key for anti-collusion route
     /// diversity: this directory's own quorum-verified subnet for it if
     /// one is on file (see [`Self::publish_verified`]), falling back to
-    /// its self-declared `host` only when there is none -- e.g. a
-    /// single-authority legacy-FETCH deployment with no quorum to derive
-    /// one from, or a descriptor installed via the plain [`Self::publish`].
+    /// its self-declared `host` only when there is none -- e.g. a vote
+    /// that named no subnet for it, or a descriptor installed via the plain
+    /// [`Self::publish`].
     fn subnet_of(&self, descriptor: &RelayDescriptor) -> Option<IpAddr> {
         self.verified_subnet.get(&descriptor.identity_public).copied().or_else(|| subnet_key(&descriptor.host))
     }

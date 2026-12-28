@@ -17,11 +17,13 @@ Versions run `v12.00`, `v12.01`, `v12.02` and so on. The crates use semver, whic
 3. Run the three end-to-end scripts (`e2e-loopback.sh`, `e2e-guard-history.sh`, `e2e-hs-publish-load.sh`). CI does not run them.
 4. Commit, push, and wait for CI to pass on that commit.
 5. Tag it, then `gh release create vX.YY --verify-tag --latest`.
+6. **Update the test VMs** after every major change: put the new authority, relay and client binaries on them and restart what was running. After resuming a saved VM, set its clock first, since signed votes are refused when clocks disagree. Running tests on the VMs still needs asking.
 
 Release notes say what changed, what users must do when upgrading, what was tested, what was **not** tested, and what is still open.
 
 ## Working rules
 
+- **Update the tests with every major change:** add or change tests so they cover what changed, and say where that wasn't possible.
 - Ask before running tests, including the end-to-end scripts.
 - Commit, push and publish only when asked.
 - Report failed or skipped checks plainly.

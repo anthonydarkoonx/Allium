@@ -1,4 +1,4 @@
-# Security status of Allium v12.07
+# Security status of Allium v12.08
 
 This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
@@ -54,7 +54,6 @@ These are known and not fixed in this release.
 - Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
 - The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays. The 2026-12-25 re-check did not look at it either.
 - A service's local server cannot tell a cut-off request from a finished one (#2, R8).
-- **With one authority, a vote that never arrives turns off signed votes for the rest of the run.** The client takes the silence to mean the authority does not serve votes and uses the unsigned fetch from then on. The circuit to the authority is still pinned, but relay subnets are then what each relay says about itself. Resending (below) makes a lost vote much less likely; it does not remove the fallback.
 - **Circuit building still gives up after one resend per hop,** so some connections fail on a lossy network.
 
 **Supply chain**
@@ -89,6 +88,7 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **There is no unsigned fallback for the relay list.** A client or relay with one authority used to take a missing signed vote to mean the authority did not serve votes, and used the unsigned fetch for the rest of the run, where relay subnets are only what each relay says about itself. A lost or withheld vote was enough. Now fewer than a quorum of votes fails the fetch, with one authority as with several, and the next fetch asks for a vote again. A hidden service that gets no vote at start-up exits. A vote is only accepted near its own time (from 2 minutes before it was signed to 12 minutes after), so a machine with a wrong clock now fails here where it used to carry on unsigned.
 - **The direct directory request is sent again when the reply goes quiet** (clients and relays), and the new copy fills in the lost pieces. Before, one lost cell lost the whole reply. In a single-machine test with 2% loss and 10 ms delay on the authority's own traffic, directory fetches that succeeded went from 41 of 50 to 50 of 50, the median time from 43.5 s to 1.0 s, and fallbacks to the unsigned fetch from 7 to 0. So that two copies fit together, the authority hands out the same signed vote for 30 s while its relay list is unchanged; an older authority signs each one afresh, and a resent vote then fails its signature check.
 - **A hidden service tunnel goes on reading while it waits to send.** The random delay before each cell is now slept with the circuit unlocked, acknowledgements and resends have their own thread, and one acknowledgement covers all that arrived before it was sent. Before, a large download could fall behind until it nearly stopped. The delay per cell is unchanged, but acknowledgements no longer queue behind data: a side that is sending both delays them independently.
 - **A relay fetches the directory when asked to extend to a relay it does not list** (at most once every 5 s), and no longer fails the circuit for it. It refreshed only every `--publish-interval` (20 minutes by default) after its first minute, so a newly joined relay could be refused for that long. It still never extends to an unlisted address: the client's resend is accepted once the relay is listed. A private or loopback target still fails the circuit.

@@ -193,40 +193,6 @@ fn trusted_authority_keys_fixed(args: &Args) -> Option<Vec<[u8; 32]>> {
     )
 }
 
-/// Fetch the current live relay set from `args.authority` into a fresh,
-/// local [`Directory`].
-///
-/// Every returned descriptor is re-verified locally before being trusted
-/// -- the point of a self-signed descriptor is exactly that a caller need
-/// not take the authority's word for it: [`Directory::publish`] re-checks
-/// each Ed25519 signature itself, so the authority can omit entries
-/// (censor) or add its own relays, but cannot forge or alter one it
-/// didn't sign.
-///
-/// Single-authority addresses that have already answered a VOTE request
-/// with "I don't implement that" are remembered here for the life of the
-/// process, so a later call skips straight to legacy FETCH instead of
-/// paying a fresh [`DIR_ROUND_TRIP_TIMEOUT`]-second wait on a reply that
-/// will never come.
-///
-/// This matters more than it looks: [`fetch_relay_directory`] is called
-/// on every circuit rebuild (see `pool.rs`'s retry path), and a relay
-/// that rebuilds circuits often -- e.g. because a target keeps refusing
-/// CONNECT -- was paying that timeout on every single retry. Confirmed
-/// live: a client hammering short-lived, edge-specific CDN URLs (each
-/// valid only briefly) kept losing the race against its own rebuild
-/// latency, so the wasted wait wasn't just slow, it was actively causing
-/// the next attempt to fail too by the time it landed.
-///
-/// Deliberately scoped to the single-authority case only (matching
-/// exactly the branch below that takes legacy FETCH): a multi-authority
-/// quorum's per-address vote support isn't assumed to be uniform, so it
-/// is never cached or skipped here.
-fn no_vote_authorities() -> &'static Mutex<HashSet<String>> {
-    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// Security audit fix (2026-09-26, finding #5 -- no vetting before
 /// self-declaring "guard"): how long this process must have observed an
 /// identity's descriptor before it is eligible to be picked as an
@@ -422,6 +388,20 @@ fn fetch_descriptor_pool(
     pool
 }
 
+/// Fetch the current live relay set from `args.authority` into a fresh,
+/// local [`Directory`].
+///
+/// Every returned descriptor is re-verified locally before being trusted
+/// -- the point of a self-signed descriptor is exactly that a caller need
+/// not take the authority's word for it: [`Directory::publish`] re-checks
+/// each Ed25519 signature itself, so the authority can omit entries
+/// (censor) or add its own relays, but cannot forge or alter one it
+/// didn't sign.
+///
+/// The relay list is only taken from signed votes, with one authority as with
+/// several. A fetch that gets fewer than a quorum of them fails; there is no
+/// unsigned alternative, so losing a vote (or having it withheld) cannot make
+/// this process trust what relays say about their own subnets.
 pub fn fetch_relay_directory(args: &Args, label: &str) -> Result<Directory, CliExit> {
     let trusted_keys = trusted_authority_keys_fixed(args);
     let addresses = authority_addresses(args);
@@ -436,81 +416,47 @@ pub fn fetch_relay_directory(args: &Args, label: &str) -> Result<Directory, CliE
         )));
     }
 
-    // See `no_vote_authorities`'s doc comment.
-    let skip_vote =
-        addresses.len() == 1 && no_vote_authorities().lock().unwrap().contains(&addresses[0].to_string());
-
-    let mut votes = if skip_vote { Vec::new() } else { fetch_votes(&addresses, trusted_keys.as_deref(), label) };
-
-    let (descriptors, measured, verified_subnets) = if !votes.is_empty() || addresses.len() > 1 {
-        let distinct_authorities: HashSet<&Vec<u8>> = votes.iter().map(|v| &v.authority).collect();
-        if distinct_authorities.len() < quorum {
-            return Err(CliExit::error(format!(
-                "{label}: no directory consensus: only {} valid authority vote(s), need {quorum} for a quorum",
-                votes.len()
-            )));
-        }
-        // Descriptors are fetched from the voting authorities in turn, until every relay a
-        // quorum agreed on is covered (normally the first fetch does it). Each one is
-        // checked against the votes' digests, so the authority that serves them can't
-        // substitute its own.
-        //
-        // A relay that republishes between the vote and the descriptor fetch gets a new
-        // descriptor whose digest the (older) vote does not list, so that relay would be
-        // dropped and the client would work from a shortened relay list. When the vote
-        // lists relays no fetched descriptor matches, fetch a fresh vote and the
-        // descriptors again (bounded, with a short pause) so both come from the same moment.
-        let mut attempt = 0;
-        loop {
-            let pool = fetch_descriptor_pool(&addresses, trusted_keys.as_deref(), &votes, quorum, label);
-            let unmatched = missing_identities(&votes, quorum, &pool).map(|m| m.len()).unwrap_or(0);
-            if unmatched == 0 || attempt >= DIRECTORY_FETCH_RETRIES {
-                if unmatched > 0 {
-                    say(&format!(
-                        "{label}: {unmatched} relay(s) in the vote had no matching descriptor after {} fetch(es) \
-                         (republished mid-fetch?); continuing without them",
-                        attempt + 1
-                    ));
-                }
-                break compute_consensus(&votes, quorum, &pool).map_err(|e| CliExit::error(format!("{label}: {e}")))?;
+    let mut votes = fetch_votes(&addresses, trusted_keys.as_deref(), label);
+    let distinct_authorities: HashSet<&Vec<u8>> = votes.iter().map(|v| &v.authority).collect();
+    if distinct_authorities.len() < quorum {
+        return Err(CliExit::error(format!(
+            "{label}: no directory consensus: only {} valid authority vote(s), need {quorum} for a quorum",
+            votes.len()
+        )));
+    }
+    // Descriptors are fetched from the voting authorities in turn, until every relay a
+    // quorum agreed on is covered (normally the first fetch does it). Each one is
+    // checked against the votes' digests, so the authority that serves them can't
+    // substitute its own.
+    //
+    // A relay that republishes between the vote and the descriptor fetch gets a new
+    // descriptor whose digest the (older) vote does not list, so that relay would be
+    // dropped and the client would work from a shortened relay list. When the vote
+    // lists relays no fetched descriptor matches, fetch a fresh vote and the
+    // descriptors again (bounded, with a short pause) so both come from the same moment.
+    let mut attempt = 0;
+    let (descriptors, measured, verified_subnets) = loop {
+        let pool = fetch_descriptor_pool(&addresses, trusted_keys.as_deref(), &votes, quorum, label);
+        let unmatched = missing_identities(&votes, quorum, &pool).map(|m| m.len()).unwrap_or(0);
+        if unmatched == 0 || attempt >= DIRECTORY_FETCH_RETRIES {
+            if unmatched > 0 {
+                say(&format!(
+                    "{label}: {unmatched} relay(s) in the vote had no matching descriptor after {} fetch(es) \
+                     (republished mid-fetch?); continuing without them",
+                    attempt + 1
+                ));
             }
-            attempt += 1;
-            std::thread::sleep(DIRECTORY_FETCH_RETRY_PAUSE);
-            let fresh = fetch_votes(&addresses, trusted_keys.as_deref(), label);
-            let distinct: HashSet<&Vec<u8>> = fresh.iter().map(|v| &v.authority).collect();
-            if distinct.len() < quorum {
-                // The refetch lost a quorum; keep the votes we had rather than fail a fetch that worked.
-                continue;
-            }
-            votes = fresh;
+            break compute_consensus(&votes, quorum, &pool).map_err(|e| CliExit::error(format!("{label}: {e}")))?;
         }
-    } else {
-        // A single authority that doesn't speak VOTE yet (an older
-        // build, or one we already know doesn't implement it -- see
-        // `skip_vote` above): fall back to the legacy unsigned FETCH,
-        // which is no weaker than what a one-authority setup always had
-        // (the circuit to it is still pinned to --trust-authority).
-        no_vote_authorities().lock().unwrap().insert(addresses[0].to_string());
-        if skip_vote {
-            say(&format!("{label}: authority does not serve signed votes (cached); using legacy FETCH"));
-        } else {
-            say(&format!("{label}: authority does not serve signed votes; using legacy FETCH"));
+        attempt += 1;
+        std::thread::sleep(DIRECTORY_FETCH_RETRY_PAUSE);
+        let fresh = fetch_votes(&addresses, trusted_keys.as_deref(), label);
+        let distinct: HashSet<&Vec<u8>> = fresh.iter().map(|v| &v.authority).collect();
+        if distinct.len() < quorum {
+            // The refetch lost a quorum; keep the votes we had rather than fail a fetch that worked.
+            continue;
         }
-        let reply = dir_round_trip(
-            &addresses[0],
-            trusted_keys.as_deref(),
-            &encode_fetch_request(DESCRIPTOR_VERSION_2),
-            label,
-        )
-        .map_err(|e| CliExit::error(e.to_string()))?;
-        let descriptors = decode_fetch_reply(&reply)
-            .map_err(|e| CliExit::error(format!("{label}: directory authority sent a malformed reply: {e}")))?;
-        // No votes at all in this branch (single authority, legacy FETCH
-        // only), so there is no quorum to derive a verified subnet from
-        // either -- every descriptor here falls back to its self-declared
-        // host for subnet-diversity purposes, exactly as risky as the
-        // single-authority case already is for everything else.
-        (descriptors, HashMap::new(), HashMap::new())
+        votes = fresh;
     };
 
     if !votes.is_empty() {
@@ -2177,5 +2123,19 @@ mod tests {
         keys.insert("middle".to_string(), vec![2u8; 4]);
         assert!(check_post_quantum(true, &hops, &keys).is_ok());
         assert!(check_post_quantum(false, &hops, &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn a_lone_authority_that_sends_no_vote_ends_the_fetch() {
+        // It never answers. Without a signed vote the fetch must stop there,
+        // not go on to ask for the list unsigned.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let args = Args {
+            role: "client".to_string(),
+            authority: Some(silent.local_addr().unwrap().to_string()),
+            ..Args::default()
+        };
+        let error = fetch_relay_directory(&args, "client").err().expect("no vote, so no directory").to_string();
+        assert!(error.contains("no directory consensus"), "{error}");
     }
 }

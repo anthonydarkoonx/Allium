@@ -1,6 +1,6 @@
 # Allium documentation
 
-This is the operator and user guide for Allium v12.07. For a short overview and a five-minute start, see [`README.md`](README.md).
+This is the operator and user guide for Allium v12.08. For a short overview and a five-minute start, see [`README.md`](README.md).
 
 The guide was checked against the v11.43 source and binaries, and updated for later changes where they apply. Where a behaviour is a limitation or an open gap, it says so. Defaults quoted below are meant to be the ones in this release.
 
@@ -57,7 +57,7 @@ Every authority and relay has a 32-byte master key, stored hex-encoded in the fi
 
 ### What the authority does
 
-Relays publish a signed descriptor to the authority at startup and then every `--publish-interval` seconds (default 1200). They also refresh their list of other relays from it. A client fetches the list, verifies the authority's signed vote, and picks a guard, middle and exit.
+Relays publish a signed descriptor to the authority at startup and then every `--publish-interval` seconds (default 1200). They also refresh their list of other relays from it. A client fetches the list, verifies the authority's signed vote, and picks a guard, middle and exit. Clients and relays use the list only with a signed vote: there is no unsigned fallback. A vote is accepted from 2 minutes before it was signed until 12 minutes after, so keep the clocks of all machines roughly in step with the authority's.
 
 A relay's `--bind` host is **the address it publishes**. This CLI has no separate advertise option, so bind to the real address other nodes can reach.
 
@@ -633,7 +633,7 @@ The release includes `vendor/` and `vendor-server/`, so the build on the server 
 (cd Authority && cargo test --release)
 ```
 
-At v12.07 these run 697, 878 and 884 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
+At v12.08 these run 698, 879 and 885 tests respectively, all passing in CI. CI does not run the three end-to-end scripts listed in [section 3](#3-local-test-network).
 
 ### 10.2 Fuzz test
 
@@ -727,6 +727,7 @@ Report security problems privately to the repository owner.
 | A relay is never listed | It never published: check the relay's log for `published descriptor to …`; check the UDP port is open; check its `--bind` is a reachable address, not `0.0.0.0`; check it is on the authority's `--authorities` list if one is set. A relay retries a failed publish after 5 s, then 10 s, 20 s … up to 300 s, so a transient failure heals by itself |
 | `refused the descriptor: this address block has already published 32 new identities in the last 3600s` | The authority limits each address block (IPv4 /16) to 32 new relay identities per hour. Testing more than 32 relays from one machine hits it, because they all publish from the same address. Use fewer relays, or wait an hour; real relays on separate networks are not affected |
 | Hidden services fail when a relay has several workers | An **exit** relay is running with `ALLIUM_RELAY_WORKERS` above 1; its introduction and rendezvous state is per worker. Set it back to 1 on exits. Guards and middles are fine with more |
+| `no directory consensus: only 0 valid authority vote(s), need 1 for a quorum` | No signed vote arrived or none was accepted; a client prints the reason on the line above. Check that the authority is running and reachable, that `--trust-authority` matches its identity, and that this machine's clock is within 2 minutes of the authority's |
 | Client port already in use | Another client is on `--socks-port`; pick a different one |
 | `either all of --guard/--middle/--exit, or --authority, is required` | Give a full manual route or an authority |
 | Hidden service gives an empty response | The service is down or republishing; or the service is client-authorized and you have no (or the wrong) `--client-auth-key-file` |

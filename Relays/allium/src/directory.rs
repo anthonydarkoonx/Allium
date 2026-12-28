@@ -53,7 +53,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, UdpSocket};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -1146,8 +1145,8 @@ impl fmt::Debug for Directory {
 // legacy-FETCH-only here (a real gap: a single compromised/MITM'd
 // authority fully controlled the caller's view of the network), and
 // `dir_round_trip` itself
-// (the one-hop request/reply primitive both the vote and legacy-FETCH
-// paths are built on) is unchanged.
+// (the one-hop request/reply primitive both the vote and the descriptor
+// fetch are built on) is unchanged.
 //
 // **Written but unverified pending real cargo build** (see the crate's
 // top-level README.md): this is `tokio`-free (it reuses `CircuitBuilder`,
@@ -1317,20 +1316,6 @@ pub fn register_over_circuit(agent: &mut crate::nat::NatAgent, trusted: Option<V
     Ok(())
 }
 
-/// Client-side, process-lifetime memory of which single-authority addresses
-/// have already answered a VOTE request with "I don't implement that" (an
-/// older build, or a legacy-FETCH-only deployment), so a later call skips
-/// straight to legacy FETCH instead of paying a fresh
-/// [`DIR_ROUND_TRIP_TIMEOUT`]-second wait on a vote reply that will never
-/// come. Mirrors `allium_cli`'s `dirclient::no_vote_authorities` --
-/// deliberately scoped to the single-authority case only, same as there: a
-/// multi-authority quorum's per-address vote support isn't assumed uniform,
-/// so it is never cached or skipped for that case.
-fn no_vote_authorities() -> &'static Mutex<HashSet<Addr>> {
-    static CACHE: OnceLock<Mutex<HashSet<Addr>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// How many times [`fetch_relay_directory`] re-fetches the vote and descriptors when the vote lists
 /// relays whose descriptors no longer match (a relay republished between the two fetches).
 const DIRECTORY_FETCH_RETRIES: usize = 3;
@@ -1422,74 +1407,49 @@ fn fetch_descriptor_pool(
 /// didn't sign the private key for. A descriptor that fails to verify is
 /// dropped, not fatal to the whole fetch.
 ///
-/// A lone configured authority that doesn't answer `VOTE_REQUEST` at all
-/// (an older build, or a deliberately legacy-FETCH-only deployment) falls
-/// back to the unsigned legacy `FETCH` -- no weaker than a one-authority
-/// setup always was, since the circuit to it is still pinned by `trusted`
-/// when given. A *multi*-authority deployment never takes this fallback:
-/// if fewer than a quorum of configured authorities answer a vote, the
-/// fetch fails loudly rather than silently trusting whichever one did.
+/// A lone authority is held to the same rule (a quorum of one). A fetch that
+/// gets fewer than a quorum of signed votes fails; there is no unsigned
+/// alternative, so losing a vote (or having it withheld) cannot make the
+/// caller trust what relays say about their own subnets.
 pub fn fetch_relay_directory(addresses: &[Addr], trusted: Option<Vec<[u8; KEY_LEN]>>) -> Result<Directory, DirectoryError> {
     if addresses.is_empty() {
         return Err(DirectoryError::Generic("no directory authority address given".to_string()));
     }
 
     let quorum = default_quorum(addresses.len() as i64) as usize;
-    let skip_vote = addresses.len() == 1 && no_vote_authorities().lock().unwrap().contains(&addresses[0]);
-
-    let mut votes: Vec<Vote> = if skip_vote { Vec::new() } else { fetch_votes(addresses, &trusted) };
-
-    let (descriptors, measured, verified_subnets): (Vec<RelayDescriptor>, BTreeMap<[u8; KEY_LEN], u64>, BTreeMap<[u8; KEY_LEN], SubnetKey>) = if !votes.is_empty() || addresses.len() > 1 {
-        let distinct_authorities: HashSet<[u8; KEY_LEN]> = votes.iter().map(|v| v.authority).collect();
-        if distinct_authorities.len() < quorum {
-            return Err(DirectoryError::Generic(format!(
-                "no directory consensus: only {} valid authority vote(s), need {quorum} for a quorum",
-                distinct_authorities.len()
-            )));
+    let mut votes = fetch_votes(addresses, &trusted);
+    let distinct_authorities: HashSet<[u8; KEY_LEN]> = votes.iter().map(|v| v.authority).collect();
+    if distinct_authorities.len() < quorum {
+        return Err(DirectoryError::Generic(format!(
+            "no directory consensus: only {} valid authority vote(s), need {quorum} for a quorum",
+            distinct_authorities.len()
+        )));
+    }
+    // Descriptors are fetched from the voting authorities in turn, until every relay a
+    // quorum agreed on is covered (normally the first fetch does it). Each one is checked
+    // against the votes' digests, so the authority that serves them can't substitute its own.
+    //
+    // A relay that republishes between the vote and the descriptor fetch gets a new
+    // descriptor whose digest the (older) vote does not list, so it would be dropped and the
+    // result would be a shortened relay list. When the vote lists relays no fetched
+    // descriptor matches, fetch a fresh vote and the descriptors again (bounded, with a
+    // short pause) so both come from the same moment.
+    let mut attempt = 0;
+    let (descriptors, measured, verified_subnets): (Vec<RelayDescriptor>, BTreeMap<[u8; KEY_LEN], u64>, BTreeMap<[u8; KEY_LEN], SubnetKey>) = loop {
+        let pool = fetch_descriptor_pool(addresses, &trusted, &votes, quorum);
+        let unmatched = missing_identities(&votes, quorum, &pool).map(|m| m.len()).unwrap_or(0);
+        if unmatched == 0 || attempt >= DIRECTORY_FETCH_RETRIES {
+            break compute_consensus(&votes, quorum, &pool).map_err(|e| DirectoryError::Generic(e.to_string()))?;
         }
-        // Descriptors are fetched from the voting authorities in turn, until every relay a
-        // quorum agreed on is covered (normally the first fetch does it). Each one is checked
-        // against the votes' digests, so the authority that serves them can't substitute its own.
-        //
-        // A relay that republishes between the vote and the descriptor fetch gets a new
-        // descriptor whose digest the (older) vote does not list, so it would be dropped and the
-        // result would be a shortened relay list. When the vote lists relays no fetched
-        // descriptor matches, fetch a fresh vote and the descriptors again (bounded, with a
-        // short pause) so both come from the same moment.
-        let mut attempt = 0;
-        loop {
-            let pool = fetch_descriptor_pool(addresses, &trusted, &votes, quorum);
-            let unmatched = missing_identities(&votes, quorum, &pool).map(|m| m.len()).unwrap_or(0);
-            if unmatched == 0 || attempt >= DIRECTORY_FETCH_RETRIES {
-                break compute_consensus(&votes, quorum, &pool).map_err(|e| DirectoryError::Generic(e.to_string()))?;
-            }
-            attempt += 1;
-            std::thread::sleep(DIRECTORY_FETCH_RETRY_PAUSE);
-            let fresh = fetch_votes(addresses, &trusted);
-            let distinct: HashSet<[u8; KEY_LEN]> = fresh.iter().map(|v| v.authority).collect();
-            if distinct.len() < quorum {
-                // The refetch lost a quorum; keep the votes we had rather than fail a fetch that worked.
-                continue;
-            }
-            votes = fresh;
+        attempt += 1;
+        std::thread::sleep(DIRECTORY_FETCH_RETRY_PAUSE);
+        let fresh = fetch_votes(addresses, &trusted);
+        let distinct: HashSet<[u8; KEY_LEN]> = fresh.iter().map(|v| v.authority).collect();
+        if distinct.len() < quorum {
+            // The refetch lost a quorum; keep the votes we had rather than fail a fetch that worked.
+            continue;
         }
-    } else {
-        // A single authority that doesn't speak VOTE yet (an older build,
-        // or one we already know doesn't implement it -- see
-        // `no_vote_authorities`'s doc comment): fall back to the legacy
-        // unsigned FETCH, which is no weaker than what a one-authority
-        // setup always had (the circuit to it is still pinned to
-        // `trusted` when given).
-        no_vote_authorities().lock().unwrap().insert(addresses[0].clone());
-        let reply_bytes = dir_round_trip(&addresses[0], trusted.clone(), &encode_fetch_request_default())?;
-        let descriptors = decode_fetch_reply(&reply_bytes)
-            .map_err(|e| DirectoryError::Generic(format!("directory authority sent a malformed reply: {e}")))?;
-        // No votes at all in this branch (single authority, legacy FETCH
-        // only), so there is no quorum to derive a verified subnet from
-        // either -- every descriptor here falls back to its self-declared
-        // host for subnet-diversity purposes, exactly as risky as the
-        // single-authority case already is for everything else.
-        (descriptors, BTreeMap::new(), BTreeMap::new())
+        votes = fresh;
     };
 
     let mut directory = Directory::new(DirectoryOptions::default())?;
@@ -2143,8 +2103,8 @@ mod tests {
     }
 
     /// Without any quorum-verified subnet at all (e.g. `publish_verified`
-    /// called with `None`, matching a single-authority legacy-FETCH
-    /// fallback with no votes to aggregate), `subnet_of` must fall back to
+    /// called with `None`, as for a descriptor that no vote supplied a
+    /// subnet for), `subnet_of` must fall back to
     /// the self-declared host exactly as it always did -- this fix must
     /// not make diversity checking *more* permissive than before when
     /// there's genuinely no verified data to use.
@@ -2401,8 +2361,7 @@ mod tests {
     /// into `consensus::decode_vote`'s `(authority, signature, message)`
     /// shape -- the single highest-risk line in that fix, since getting it
     /// wrong would silently break every vote's verification (either
-    /// rejecting every legitimate vote, permanently falling back to
-    /// unsigned FETCH, or -- if some other mistake happened to compile --
+    /// rejecting every legitimate vote, so that no fetch succeeds, or -- if some other mistake happened to compile --
     /// accepting a forged one). Exercises the exact closure shape used
     /// there against real `ed25519-dalek` signing/verification (no
     /// network needed: `encode_vote`/`decode_vote` are pure wire framing).
@@ -2432,6 +2391,35 @@ mod tests {
         let mut tampered = encoded.clone();
         *tampered.last_mut().unwrap() ^= 0xFF;
         assert!(decode_vote(&tampered, Trusted::Keys(&[public]), now, |pk, sig, msg| (ops.verify)(pk, msg, sig)).is_err());
+    }
+
+    /// This crate's own `AuthorityService` answers FETCH but not VOTE, which
+    /// makes it the authority a lost or withheld vote looks like. A lone
+    /// authority is held to a quorum of one, so the fetch must fail rather
+    /// than take the unsigned list it would happily serve.
+    #[test]
+    fn test_a_lone_authority_that_sends_no_vote_is_not_asked_for_an_unsigned_list() {
+        use crate::relay::RelayNodeOptions;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("failed to start tokio runtime");
+        let local = tokio::task::LocalSet::new();
+
+        let outcome: Result<usize, String> = local.block_on(&rt, async move {
+            let directory = Rc::new(RefCell::new(Directory::new(DirectoryOptions::default()).map_err(|e| e.to_string())?));
+            let node = Rc::new(RefCell::new(RelayNode::new(RelayNodeOptions::default()).map_err(|e| e.to_string())?));
+            let authority_addr = RelayNode::start(&node, ("127.0.0.1".to_string(), 0)).await.map_err(|e| e.to_string())?;
+            AuthorityService::install(&node, directory);
+            tokio::task::spawn_local(RelayNode::serve_loop(node.clone()));
+
+            tokio::task::spawn_blocking(move || {
+                fetch_relay_directory(&[authority_addr], None).map(|d| d.all().len()).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        });
+
+        let error = outcome.expect_err("no vote, so no directory");
+        assert!(error.contains("no directory consensus"), "{error}");
     }
 
     /// Security audit fix (2026-09-26, finding MH2 -- NAT-rendezvous
