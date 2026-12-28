@@ -45,6 +45,7 @@
 //! [`decode_descriptor`]/[`decode_hs_descriptor`] only parse the wire
 //! shape.
 
+use std::time::{Duration, Instant};
 use std::fmt;
 
 use crate::directory::{DESCRIPTOR_VERSION_1, DESCRIPTOR_VERSION_2, RelayDescriptor};
@@ -1008,6 +1009,53 @@ const MAX_REASSEMBLED_LEN: usize = MESSAGE_HEADER_LEN
             + 1 // extension count byte
             + MAX_EXTENSION_COUNT * (1 + 2 + MAX_EXTENSION_VALUE_LEN));
 
+/// Out-of-order pieces of a reply that may be held while a lost one is asked for again.
+const REPLY_MAX_PENDING: usize = 4096;
+/// How long a reply may go quiet before the request is sent again; the wait
+/// doubles each time, up to [`MAX_QUIET`].
+const FIRST_QUIET: Duration = Duration::from_millis(750);
+const MAX_QUIET: Duration = Duration::from_secs(2);
+
+/// Send a directory request and collect the reply over links that lose cells.
+///
+/// A reply spans many cells and none is repeated by itself. Whenever nothing
+/// new has arrived for a while the request is sent again, and the pieces of the
+/// new copy fill the gaps left by the earlier ones. `receive` returns `None` if
+/// no cell arrived within the time it was given. The result is `None` if the
+/// reply was still incomplete after `patience`.
+///
+/// The request must be safe for the authority to be given more than once.
+pub fn collect_reply<S, E: From<DirWireError>>(
+    state: &mut S,
+    patience: Duration,
+    mut send: impl FnMut(&mut S) -> Result<(), E>,
+    mut receive: impl FnMut(&mut S, Duration) -> Result<Option<Vec<u8>>, E>,
+) -> Result<Option<Vec<u8>>, E> {
+    let mut reassembler = DirReassembler::new(REPLY_MAX_PENDING);
+    let deadline = Instant::now() + patience;
+    let mut quiet = FIRST_QUIET;
+    send(state)?;
+    let mut resend_at = Instant::now() + quiet;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        if now >= resend_at {
+            send(state)?;
+            quiet = (quiet * 2).min(MAX_QUIET);
+            resend_at = Instant::now() + quiet;
+        }
+        let wait = resend_at.min(deadline).saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        if let Some(raw) = receive(state, wait)? {
+            if let Some(message) = reassembler.push(&raw)? {
+                return Ok(Some(message));
+            }
+            resend_at = Instant::now() + quiet;
+        }
+    }
+}
+
 /// Reassembles one directory-protocol message from its Fragment cells.
 ///
 /// A thin, purpose-built wrapper around [`crate::fragment::Reassembler`]
@@ -1068,6 +1116,51 @@ impl Default for DirReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run [`collect_reply`] against a peer that answers every request with the
+    /// whole reply, over a link that drops the pieces `lose(request, piece)` picks.
+    fn collect_over_lossy_link(reply: &[u8], lose: impl Fn(usize, usize) -> bool) -> (Option<Vec<u8>>, usize) {
+        struct Link {
+            requests: usize,
+            arriving: std::collections::VecDeque<Vec<u8>>,
+        }
+        let mut link = Link { requests: 0, arriving: Default::default() };
+        let got = collect_reply::<_, DirWireError>(
+            &mut link,
+            Duration::from_secs(10),
+            |link| {
+                let pieces = fragment_message(reply, 256);
+                let request = link.requests;
+                link.arriving.extend(pieces.into_iter().enumerate().filter(|(i, _)| !lose(request, *i)).map(|(_, p)| p));
+                link.requests += 1;
+                Ok(())
+            },
+            |link, wait| {
+                let piece = link.arriving.pop_front();
+                if piece.is_none() {
+                    std::thread::sleep(wait);
+                }
+                Ok(piece)
+            },
+        )
+        .unwrap();
+        (got, link.requests)
+    }
+
+    #[test]
+    fn test_a_reply_that_arrives_whole_is_asked_for_once() {
+        let reply: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        assert_eq!(collect_over_lossy_link(&reply, |_, _| false), (Some(reply.clone()), 1));
+    }
+
+    #[test]
+    fn test_lost_pieces_are_filled_in_from_a_second_copy_of_the_reply() {
+        let reply: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        // The first piece is lost, so everything after it waits, and the second
+        // copy loses different pieces from the first.
+        let lose = |request: usize, piece: usize| piece % 7 == request;
+        assert_eq!(collect_over_lossy_link(&reply, lose), (Some(reply.clone()), 2));
+    }
     use crate::directory::CreateOptions;
 
     fn make_descriptor(version: u8) -> RelayDescriptor {

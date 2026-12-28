@@ -41,7 +41,7 @@ use crate::cell::Command;
 use crate::circuit::{Addr, CircuitBuilder, DEFAULT_SEND_JITTER};
 use crate::consensus::{Trusted, Vote, compute_consensus, decode_vote, default_quorum, encode_vote_request, missing_identities};
 use crate::dirwire::{
-    DirReassembler, decode_fetch_reply, decode_fetch_request, decode_publish_request, encode_fetch_reply,
+    DirReassembler, collect_reply, decode_fetch_reply, decode_fetch_request, decode_publish_request, encode_fetch_reply,
     encode_fetch_request_default, encode_publish_reply, fragment_message_default,
 };
 use crate::layer::Kind;
@@ -116,6 +116,12 @@ pub enum DirectoryError {
     PreferredGuardUnavailable(String),
     SybilRateLimited(String),
 }
+impl From<crate::dirwire::DirWireError> for DirectoryError {
+    fn from(e: crate::dirwire::DirWireError) -> Self {
+        DirectoryError::Generic(format!("malformed directory reply fragment: {e}"))
+    }
+}
+
 impl fmt::Display for DirectoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1202,15 +1208,25 @@ pub fn dir_round_trip(authority_addr: &Addr, trusted: Option<Vec<[u8; KEY_LEN]>>
     builder
         .add_hop("authority", authority_addr.clone(), None, None, None)
         .map_err(|e| DirectoryError::Generic(format!("directory authority handshake failed: {e}")))?;
-    for wire_bytes in fragment_message_default(request_bytes) {
-        builder
-            .send(&wire_bytes, authority_addr)
-            .map_err(|e| DirectoryError::Generic(format!("send to directory authority failed: {e}")))?;
-    }
-    receive_and_reassemble(&builder)
+    let pieces = fragment_message_default(request_bytes);
+    collect_reply(
+        &mut builder,
+        Duration::from_secs_f64((DIR_ROUND_TRIP_TIMEOUT * 4.0).max(10.0)),
+        |builder| -> Result<(), DirectoryError> {
+            for wire_bytes in &pieces {
+                builder
+                    .send(wire_bytes, authority_addr)
+                    .map_err(|e| DirectoryError::Generic(format!("send to directory authority failed: {e}")))?;
+            }
+            Ok(())
+        },
+        // An error is a timeout, or a foreign or malformed datagram: keep waiting.
+        |builder, wait| Ok(builder.receive(Some(wait.as_secs_f64())).ok()),
+    )?
+    .ok_or_else(|| DirectoryError::Generic("directory authority did not answer in time".to_string()))
 }
 
-/// Shared by [`dir_round_trip`]/[`register_over_circuit`]: poll `builder`
+/// Used by [`register_over_circuit`]: poll `builder`
 /// for reply fragments until a complete message reassembles or the
 /// overall deadline passes. Factored out (2026-09-26, finding MH2) rather
 /// than copied a second time.

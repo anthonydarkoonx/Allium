@@ -25,7 +25,7 @@ use allium::directory::{
     Directory, DirectoryError, DirectoryOptions, RelayDescriptor, SelectRouteOptions,
     DESCRIPTOR_VERSION_2,
 };
-use allium::dirwire::{decode_fetch_reply, encode_fetch_request, fragment_message, DirReassembler, DirWireError};
+use allium::dirwire::{collect_reply, decode_fetch_reply, encode_fetch_request, fragment_message, DirReassembler, DirWireError};
 use allium::fragment::DEFAULT_MTU;
 use allium::handshake::HandshakeKeys;
 use allium::nat::{request_punch, NatError};
@@ -144,30 +144,23 @@ pub fn dir_round_trip(
     )?;
     say(&format!("{label}: contacting directory authority at {authority_addr_text} ..."));
     builder.add_hop("authority", authority_addr.clone(), None, None, None)?;
-    for wire_bytes in fragment_message(request_bytes, DEFAULT_MTU) {
-        builder.send(&wire_bytes, authority_addr.clone(), EncryptOptions::default())?;
-    }
-
-    receive_reassembled(&builder)
-}
-
-fn receive_reassembled(builder: &CircuitBuilder<'_>) -> Result<Vec<u8>, DirClientError> {
-    let mut reassembler = DirReassembler::new(64);
-    let deadline = Instant::now() + Duration::from_secs_f64((DIR_ROUND_TRIP_TIMEOUT * 4.0).max(10.0));
-    loop {
-        if Instant::now() >= deadline {
-            return Err(DirClientError("directory authority did not answer in time".to_string()));
-        }
-        match builder.receive(Some(Duration::from_secs_f64(DIR_ROUND_TRIP_TIMEOUT))) {
-            Ok(raw) => {
-                if let Some(message) = reassembler.push(&raw)? {
-                    return Ok(message);
-                }
+    let pieces = fragment_message(request_bytes, DEFAULT_MTU);
+    collect_reply(
+        &mut builder,
+        Duration::from_secs_f64((DIR_ROUND_TRIP_TIMEOUT * 4.0).max(10.0)),
+        |builder| -> Result<(), DirClientError> {
+            for wire_bytes in &pieces {
+                builder.send(wire_bytes, authority_addr.clone(), EncryptOptions::default())?;
             }
-            Err(CircuitError::Io(_)) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+            Ok(())
+        },
+        |builder, wait| match builder.receive(Some(wait)) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(CircuitError::Io(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+    )?
+    .ok_or_else(|| DirClientError("directory authority did not answer in time".to_string()))
 }
 
 /// Decoded `--trust-authority` hex keys, or `None` if unset -- mirrors

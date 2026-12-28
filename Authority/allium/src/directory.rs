@@ -1641,9 +1641,43 @@ const AUTHORITY_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// attacked middle while charging the publisher nothing (see
 /// `docs/audit/11.38-hs-quota-report.md`). The store bounds itself by evicting the
 /// descriptors with the least tenure instead (`BlindedHsDirectory`).
+/// How long the same vote is handed out while the relay list is unchanged. A
+/// client that lost part of a reply asks again and fills the gaps from the new
+/// copy, which only works if both copies are the same bytes. Far shorter than
+/// the lifetime of a vote.
+const VOTE_REUSE: Duration = Duration::from_secs(30);
+
+/// The last vote signed, and what it was signed over.
+struct SignedVote {
+    signed_at: std::time::Instant,
+    entries: Vec<(RelayDescriptor, u64, Option<SubnetKey>)>,
+    bytes: Vec<u8>,
+}
+
+impl SignedVote {
+    /// The vote to hand out for `entries`: the cached one if it lists exactly
+    /// these and is recent, else whatever `sign` makes now.
+    fn reuse_or_sign(
+        cached: &mut Option<SignedVote>,
+        entries: Vec<(RelayDescriptor, u64, Option<SubnetKey>)>,
+        now: std::time::Instant,
+        sign: impl FnOnce(&[(RelayDescriptor, u64, Option<SubnetKey>)]) -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        if let Some(vote) = cached {
+            if vote.entries == entries && now.saturating_duration_since(vote.signed_at) < VOTE_REUSE {
+                return Some(vote.bytes.clone());
+            }
+        }
+        let bytes = sign(&entries)?;
+        *cached = Some(SignedVote { signed_at: now, entries, bytes: bytes.clone() });
+        Some(bytes)
+    }
+}
+
 #[derive(Default)]
 struct AuthorityMaintenance {
     last_prune: Option<std::time::Instant>,
+    vote: Option<SignedVote>,
 }
 
 impl AuthorityMaintenance {
@@ -1862,7 +1896,7 @@ impl AuthorityService {
                 // signed by this authority's own Ed25519 identity -- the same
                 // key clients pin with --trust-authority -- so a client can
                 // reject any descriptor that doesn't match what was signed.
-                AuthorityService::encode_signed_vote(&node, &directory)
+                AuthorityService::encode_signed_vote(&node, &directory, &mut maintenance.borrow_mut().vote)
             } else if let Ok(descriptor) = decode_publish_request(&message) {
                 // `key.0` is this one-hop directory
                 // circuit's own verified peer address, not anything the
@@ -1935,7 +1969,7 @@ impl AuthorityService {
     /// votes lets a client derive a verified subnet for anti-collusion
     /// route diversity without ever connecting to the relay itself (see
     /// `Directory::publish_verified`).
-    fn encode_signed_vote(node: &Rc<RefCell<RelayNode>>, directory: &Rc<RefCell<Directory>>) -> Option<Vec<u8>> {
+    fn encode_signed_vote(node: &Rc<RefCell<RelayNode>>, directory: &Rc<RefCell<Directory>>, cached: &mut Option<SignedVote>) -> Option<Vec<u8>> {
         let (identity_private, identity_public) = {
             let n = node.borrow();
             (*n.handshake.identity_private_key(), n.identity_public())
@@ -1944,19 +1978,15 @@ impl AuthorityService {
             let dir = directory.borrow();
             dir.all().into_iter().cloned().map(|d| { let subnet = dir.verified_subnet_of(&d.identity_public); (d, 0u64, subnet) }).collect()
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&identity_private);
-        crate::consensus::encode_vote(
-            identity_public,
-            &entries,
-            now,
-            crate::consensus::DEFAULT_VOTE_LIFETIME,
-            |message: &[u8]| {
+        SignedVote::reuse_or_sign(cached, entries, std::time::Instant::now(), |entries| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&identity_private);
+            crate::consensus::encode_vote(identity_public, entries, now, crate::consensus::DEFAULT_VOTE_LIFETIME, |message: &[u8]| {
                 use ed25519_dalek::Signer;
                 signing_key.sign(message).to_bytes()
-            },
-        )
-        .ok()
+            })
+            .ok()
+        })
     }
 
     /// Seal one reply fragment in this authority's own layer and send it
@@ -2020,6 +2050,24 @@ impl Default for SelectRouteOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_same_vote_is_handed_out_until_the_list_changes_or_it_ages() {
+        let start = std::time::Instant::now();
+        let mut cached = None;
+        let mut signed = 0u8;
+        let mut vote = |entries: Vec<(RelayDescriptor, u64, Option<SubnetKey>)>, after: Duration| {
+            SignedVote::reuse_or_sign(&mut cached, entries, start + after, |_| {
+                signed += 1;
+                Some(vec![signed])
+            })
+        };
+        assert_eq!(vote(Vec::new(), Duration::ZERO), Some(vec![1]));
+        assert_eq!(vote(Vec::new(), VOTE_REUSE - Duration::from_secs(1)), Some(vec![1]));
+        assert_eq!(vote(Vec::new(), VOTE_REUSE), Some(vec![2]));
+        let relay = make_descriptor(&fake_ops(), "10.0.0.1", 9001, &[ROLE_MIDDLE], NOW, identity(1));
+        assert_eq!(vote(vec![(relay, 0, None)], VOTE_REUSE), Some(vec![3]), "a changed list is signed afresh");
+    }
     use crate::hashutil::hmac_sha256;
     use std::collections::HashMap as StdHashMap;
     use std::sync::{Arc, Mutex};
@@ -2665,7 +2713,7 @@ mod tests {
         .unwrap();
         assert_eq!(directory.borrow_mut().publish(descriptor.clone()).unwrap(), true);
 
-        let vote_bytes = AuthorityService::encode_signed_vote(&node, &directory).expect("vote must encode");
+        let vote_bytes = AuthorityService::encode_signed_vote(&node, &directory, &mut None).expect("vote must encode");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         let verify = |public: &[u8; 32], sig: &[u8; 64], message: &[u8]| {
             use ed25519_dalek::{Signature, Verifier, VerifyingKey};

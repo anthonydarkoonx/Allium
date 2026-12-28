@@ -1,4 +1,4 @@
-# Security status of Allium v12.06
+# Security status of Allium v12.07
 
 This file records what is fixed and what is still open from the internal review (`docs/audit/11.20-report.md`, `docs/audit/11.20-recom.md`, `docs/audit/11.21-migration-report.md`, `docs/audit/11.38-hs-quota-report.md`), checked against the v11.43 tree.
 
@@ -54,7 +54,8 @@ These are known and not fixed in this release.
 - Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
 - The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays. The 2026-12-25 re-check did not look at it either.
 - A service's local server cannot tell a cut-off request from a finished one (#2, R8).
-- **Setting up a hidden-service connection is not retried step by step,** so it often fails on a lossy network. In loopback tests with 2% loss and 20 ms delay, 41 of 60 connections were established; with 1% loss, 55 of 60.
+- **With one authority, a vote that never arrives turns off signed votes for the rest of the run.** The client takes the silence to mean the authority does not serve votes and uses the unsigned fetch from then on. The circuit to the authority is still pinned, but relay subnets are then what each relay says about itself. Resending (below) makes a lost vote much less likely; it does not remove the fallback.
+- **Circuit building still gives up after one resend per hop,** so some connections fail on a lossy network.
 
 **Supply chain**
 - Reproducible builds and signed releases are not done.
@@ -62,7 +63,7 @@ These are known and not fixed in this release.
 **Process**
 - No outside cryptographic review.
 - Findings were produced by reading the code; none were exploited. That includes R1 to R8.
-- Behaviour under real network load and packet loss has not been measured; all end-to-end runs are single-machine loopback.
+- Behaviour under real network load has not been measured. Packet loss was measured on one machine over loopback. A later run across virtual machines showed much slower connections, but the machines were themselves freezing for seconds at a time, so those timings show nothing either way.
 
 ## Re-check of 2026-12-25
 
@@ -88,6 +89,7 @@ Each item below was found by reading the v11.43 source. None was reproduced, so 
 
 ## Changes since the review reports
 
+- **The direct directory request is sent again when the reply goes quiet** (clients and relays), and the new copy fills in the lost pieces. Before, one lost cell lost the whole reply. In a single-machine test with 2% loss and 10 ms delay on the authority's own traffic, directory fetches that succeeded went from 41 of 50 to 50 of 50, the median time from 43.5 s to 1.0 s, and fallbacks to the unsigned fetch from 7 to 0. So that two copies fit together, the authority hands out the same signed vote for 30 s while its relay list is unchanged; an older authority signs each one afresh, and a resent vote then fails its signature check.
 - **A hidden service tunnel goes on reading while it waits to send.** The random delay before each cell is now slept with the circuit unlocked, acknowledgements and resends have their own thread, and one acknowledgement covers all that arrived before it was sent. Before, a large download could fall behind until it nearly stopped. The delay per cell is unchanged, but acknowledgements no longer queue behind data: a side that is sending both delays them independently.
 - **A relay fetches the directory when asked to extend to a relay it does not list** (at most once every 5 s), and no longer fails the circuit for it. It refreshed only every `--publish-interval` (20 minutes by default) after its first minute, so a newly joined relay could be refused for that long. It still never extends to an unlisted address: the client's resend is accepted once the relay is listed. A private or loopback target still fails the circuit.
 - **Connections are set up over lossy links.** Setup requests are sent again while they go unanswered: the circuit handshakes (client and relay to relay), the descriptor lookup and publish, the introduction, both rendezvous joins and the service's session key. In a loopback test with 20 ms delay and loss between the guard and the client or service, failed hidden-service connections went from 23 of 120 to 0 at 1% loss and from 34 to 0 at 2%. Real networks were not measured.
