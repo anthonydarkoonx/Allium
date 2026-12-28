@@ -54,7 +54,9 @@ These are known and not fixed in this release.
 - Uploads are capped near 40 KB/s by the per-cell send jitter. Acks are exempt; changing the rest affects the timing-privacy design.
 - The Client's own `reliability.rs` was not checked for the unbounded ack-tracker gap that was fixed in the relays. The 2026-12-25 re-check did not look at it either.
 - A service's local server cannot tell a cut-off request from a finished one (#2, R8).
-- **Circuit building still gives up after one resend per hop,** so some connections fail on a lossy network.
+- **Circuit building still gives up after one resend per hop,** so some connections, and sometimes a hidden service's start-up, fail on a lossy network.
+- **Under packet loss a hidden-service fetch sometimes returns an empty response** after the session is set up. Seen in single-machine tests with v12.07 and v12.08 clients; the cause is not yet known.
+- **A client whose clock is behind rejects recently published relays.** A descriptor has no tolerance for clock differences before its start time.
 
 **Supply chain**
 - Reproducible builds and signed releases are not done.
