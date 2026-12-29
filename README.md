@@ -77,7 +77,7 @@ Binaries land in `Client/target/release/allium`, `Relays/target/release/allium-r
 
 - **Hidden services are slow** (about 30 to 40 KB/s).
 - **A lossy network can still defeat a connection.** Lost data and setup requests are resent, but each step has a time limit, and sometimes a connection, or a hidden service's start, fails.
-- **Keep clocks synchronised.** A client or relay more than 2 minutes behind the authority, or about 12 minutes ahead, is refused the relay list, and one that is behind by less rejects the most recently published relays.
+- **Keep clocks synchronised.** Keep every machine within 2 minutes of the authority. Further behind, or about 12 minutes ahead, a client or relay is refused the relay list, and a relay or hidden service further ahead than 2 minutes has its descriptor refused.
 - **Not everything is post-quantum.** The hop to the directory authority is always classical, including for hidden-service descriptor lookups and publishes.
 - **No proof of work** on hidden-service publishes or introductions.
 - **Upgrade relays and the authority together with the client** to get the behaviour described here. A relay running older code publishes no ML-KEM key.

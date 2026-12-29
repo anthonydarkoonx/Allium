@@ -934,7 +934,7 @@ impl HiddenServiceDescriptor {
     }
 
     pub fn is_valid_at(&self, now: f64) -> bool {
-        self.not_before <= now && now <= self.not_after
+        self.not_before - crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the self-signature.
@@ -1562,6 +1562,15 @@ mod tests {
         assert_eq!(desc.intro_points, sample_intro_points());
         assert!(desc.is_valid_at(1500.0));
         assert!(!desc.is_valid_at(10000.0));
+    }
+
+    #[test]
+    fn test_descriptor_may_start_a_little_ahead_of_this_clock() {
+        let desc = HiddenServiceDescriptor::create(&fake_ops(), &identity(10), &sample_intro_points(), CreateHsDescriptorOptions { now: Some(1000.0), ..Default::default() }).unwrap();
+        let skew = crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW;
+        assert!(desc.is_valid_at(1000.0 - skew + 1.0));
+        assert!(!desc.is_valid_at(1000.0 - skew - 1.0));
+        assert!(!desc.is_valid_at(desc.not_after + 1.0));
     }
 
     #[test]

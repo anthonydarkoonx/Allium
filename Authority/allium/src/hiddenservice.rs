@@ -935,7 +935,7 @@ impl HiddenServiceDescriptor {
     }
 
     pub fn is_valid_at(&self, now: f64) -> bool {
-        self.not_before <= now && now <= self.not_after
+        self.not_before - crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the self-signature.
@@ -1316,7 +1316,7 @@ impl BlindedDescriptor {
     }
 
     pub fn is_valid_at(&self, now: f64) -> bool {
-        self.not_before <= now && now <= self.not_after
+        self.not_before - crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the signature against `blinded_public`.
@@ -1961,6 +1961,15 @@ mod tests {
     }
 
     #[test]
+    fn test_descriptor_may_start_a_little_ahead_of_this_clock() {
+        let desc = HiddenServiceDescriptor::create(&fake_ops(), &identity(10), &sample_intro_points(), CreateHsDescriptorOptions { now: Some(1000.0), ..Default::default() }).unwrap();
+        let skew = crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW;
+        assert!(desc.is_valid_at(1000.0 - skew + 1.0));
+        assert!(!desc.is_valid_at(1000.0 - skew - 1.0));
+        assert!(!desc.is_valid_at(desc.not_after + 1.0));
+    }
+
+    #[test]
     fn test_descriptor_verify_rejects_tampered_intro_auth_public() {
         let ops = fake_ops();
         let id = identity(10);
@@ -2379,6 +2388,20 @@ mod tests {
         for (secret, period, ok) in [(6u8, p, true), (7, p + 1, true), (8, p - 1, true), (9, p + 2, false), (10, p - 2, false), (11, p + 1000, false)] {
             assert_eq!(dir.publish(signed(secret, period, NOW3 - 10.0, NOW3 + 3000.0, 10)).is_ok(), ok, "period offset {}", period - p);
         }
+    }
+
+    /// A service whose clock is a fraction of a second ahead was refused, and
+    /// could not be found until its next publish.
+    #[test]
+    fn a_descriptor_from_a_clock_slightly_ahead_is_stored_and_served() {
+        let (mut dir, _) = store3();
+        let p = period3();
+        let skew = crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW;
+        assert!(dir.publish(signed(5, p, NOW3 + skew + 1.0, NOW3 + 3000.0, 10)).is_err());
+        let ahead = signed(5, p, NOW3 + 0.2, NOW3 + 3000.0, 10);
+        assert!(dir.publish(ahead.clone()).unwrap());
+        assert_eq!(dir.prune(), 0);
+        assert_eq!(dir.get(&ahead.blinded_public), Some(&ahead));
     }
 
     #[test]

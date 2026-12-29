@@ -88,6 +88,10 @@ pub const MAX_SELF_REPORTED_BANDWIDTH: u64 = 12_500_000;
 pub const DEFAULT_DESCRIPTOR_LIFETIME: f64 = 3600.0;
 /// Longest `not_after - not_before` span a [`Directory`] accepts by default.
 pub const MAX_DESCRIPTOR_LIFETIME: f64 = DEFAULT_DESCRIPTOR_LIFETIME * 24.0;
+/// How far ahead of this machine's clock a descriptor may start and still be
+/// valid, as for signed votes. Clocks differ, and a descriptor starts at the
+/// moment its publisher signed it. It still expires exactly at `not_after`.
+pub const MAX_DESCRIPTOR_CLOCK_SKEW: f64 = 120.0;
 
 pub const ROLE_GUARD: &str = "guard";
 pub const ROLE_MIDDLE: &str = "middle";
@@ -443,7 +447,7 @@ impl RelayDescriptor {
     /// Whether the descriptor is inside its validity window.
     pub fn is_valid_at(&self, now: Option<f64>) -> bool {
         let now = now.unwrap_or_else(now_unix);
-        self.not_before <= now && now <= self.not_after
+        self.not_before - MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the self-signature.
@@ -2188,6 +2192,20 @@ mod tests {
 
     fn make_dir(authorities: Vec<[u8; KEY_LEN]>, ops: Ed25519Ops) -> Directory {
         Directory::new(DirectoryOptions { authorities, ops, clock: Some(Box::new(|| TEST_CLOCK)), ..Default::default() }).unwrap()
+    }
+
+    /// A publisher whose clock is a little ahead is listed; one far ahead is not,
+    /// and no allowance is made at the other end of the window.
+    #[test]
+    fn test_a_descriptor_from_a_clock_slightly_ahead_is_accepted() {
+        let ops = fake_ops();
+        let at = |start: f64| make_descriptor(&ops, "10.0.0.1", 9001, &[ROLE_MIDDLE], start, identity(1));
+        let mut dir = make_dir(vec![], fake_ops());
+        assert!(dir.publish(at(TEST_CLOCK + MAX_DESCRIPTOR_CLOCK_SKEW + 1.0)).is_err());
+        let ahead = at(TEST_CLOCK + MAX_DESCRIPTOR_CLOCK_SKEW - 1.0);
+        assert!(dir.publish(ahead.clone()).unwrap());
+        assert!(dir.get(&ahead.identity_public).is_some());
+        assert!(!ahead.is_valid_at(Some(ahead.not_after + 1.0)));
     }
 
     #[test]

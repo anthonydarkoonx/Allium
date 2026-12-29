@@ -56,6 +56,10 @@ pub const MAX_SELF_REPORTED_BANDWIDTH: u64 = 12_500_000; // 100 Mbit/s
 pub const DEFAULT_DESCRIPTOR_LIFETIME: f64 = 3600.0;
 /// Longest `not_after - not_before` span a [`Directory`] accepts by default.
 pub const MAX_DESCRIPTOR_LIFETIME: f64 = DEFAULT_DESCRIPTOR_LIFETIME * 24.0;
+/// How far ahead of this machine's clock a descriptor may start and still be
+/// valid, as for signed votes. Clocks differ, and a descriptor starts at the
+/// moment its publisher signed it. It still expires exactly at `not_after`.
+pub const MAX_DESCRIPTOR_CLOCK_SKEW: f64 = 120.0;
 
 pub const ROLE_GUARD: &str = "guard";
 pub const ROLE_MIDDLE: &str = "middle";
@@ -423,7 +427,7 @@ impl RelayDescriptor {
     }
 
     pub fn is_valid_at(&self, now: f64) -> bool {
-        self.not_before <= now && now <= self.not_after
+        self.not_before - MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the self-signature.
@@ -1153,6 +1157,14 @@ mod tests {
             CreateOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_descriptor_may_start_a_little_ahead_of_this_clock_but_not_end_late() {
+        let d = make_descriptor(1, "10.0.0.1", &[ROLE_MIDDLE]);
+        assert!(d.is_valid_at(d.not_before - MAX_DESCRIPTOR_CLOCK_SKEW + 1.0));
+        assert!(!d.is_valid_at(d.not_before - MAX_DESCRIPTOR_CLOCK_SKEW - 1.0));
+        assert!(!d.is_valid_at(d.not_after + 1.0));
     }
 
     fn build_reachability(identity: &[u8], x25519_public: &[u8], host: &str, port: u16) -> Vec<u8> {

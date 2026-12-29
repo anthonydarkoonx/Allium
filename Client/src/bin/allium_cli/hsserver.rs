@@ -1120,12 +1120,30 @@ pub(crate) fn build_publish_request(
     Ok((inner, outer, request))
 }
 
+/// First wait before a failed descriptor publish is tried again, in seconds.
+const PUBLISH_RETRY_BASE_SECS: f64 = 5.0;
+/// Longest wait between tries of a publish that keeps failing, in seconds.
+const PUBLISH_RETRY_MAX_SECS: f64 = 60.0;
+
+/// How long to wait before the next descriptor publish. `failures` counts the
+/// publishes in a row that did not take, the authority refusing one included:
+/// until one does, the service cannot be found, so it tries again after 5 s,
+/// 10 s, 20 s, 40 s and then every 60 s, never less often than `interval`.
+fn next_publish_wait(interval: f64, failures: u32) -> f64 {
+    if failures == 0 {
+        return interval;
+    }
+    let doublings = (failures - 1).min(16) as i32;
+    (PUBLISH_RETRY_BASE_SECS * 2f64.powi(doublings)).min(PUBLISH_RETRY_MAX_SECS).min(interval)
+}
+
 /// Periodically mint a fresh descriptor from this service's current
 /// introduction points and publish it to the directory authority, over a
 /// full circuit (never contacting the authority directly -- see
 /// `dir_round_trip_over_circuit`'s doc). Runs until `stopping` is set.
 fn publish_hs_descriptor(args: &Args, identity: &ServiceIdentity, set: &IntroSet, stopping: &AtomicBool) {
     let interval = if args.publish_interval.unwrap_or(0.0) > 0.0 { args.publish_interval.unwrap() } else { crate::dirclient::DEFAULT_PUBLISH_INTERVAL };
+    let mut failures = 0u32;
     while !stopping.load(Ordering::SeqCst) {
         let generation = set.generation();
         let intro_points: Vec<IntroPoint> = set
@@ -1140,9 +1158,10 @@ fn publish_hs_descriptor(args: &Args, identity: &ServiceIdentity, set: &IntroSet
             .collect();
         // With nothing to list, leave the last descriptor in place and wait
         // for a replacement.
-        let result: Result<(), String> = (|| {
+        // `Ok(Some(why))` is the authority refusing the descriptor.
+        let result: Result<Option<String>, String> = (|| {
             if intro_points.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             let encryption_public = identity.encryption_public().map_err(|e| e.to_string())?.to_vec();
             let now = now_unix();
@@ -1170,16 +1189,22 @@ fn publish_hs_descriptor(args: &Args, identity: &ServiceIdentity, set: &IntroSet
                         intro_points.len()
                     ));
                 }
+                Ok(None)
             } else {
-                say(&format!("service: authority REFUSED the descriptor: {message}"));
+                Ok(Some(message))
             }
-            Ok(())
         })();
-        let mut wait = Duration::from_secs_f64(interval);
-        if let Err(e) = result {
-            say(&format!("service: could not reach the directory authority: {e}"));
-            wait = wait.min(Duration::from_secs(60));
+        let failure = match result {
+            Ok(None) => None,
+            Ok(Some(why)) => Some(format!("service: authority REFUSED the descriptor: {why}")),
+            Err(e) => Some(format!("service: could not reach the directory authority: {e}")),
+        };
+        failures = if failure.is_some() { failures.saturating_add(1) } else { 0 };
+        let seconds = next_publish_wait(interval, failures);
+        if let Some(failure) = failure {
+            say(&format!("{failure}; publishing again in {seconds}s"));
         }
+        let wait = Duration::from_secs_f64(seconds);
         // Sleep until the next publish is due or the introduction points change.
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline && set.generation() == generation {
@@ -2005,6 +2030,15 @@ mod tests {
         let start = Instant::now();
         let mut health = IntroHealth::new(0.0, start);
         assert_eq!(health.poll(start + Duration::from_secs(100_000)), ProbeAction::Wait);
+    }
+
+    #[test]
+    fn a_publish_that_did_not_take_is_tried_again_soon() {
+        assert_eq!(next_publish_wait(1200.0, 0), 1200.0);
+        let waits: Vec<f64> = (1..=6).map(|failures| next_publish_wait(1200.0, failures)).collect();
+        assert_eq!(waits, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]);
+        assert_eq!(next_publish_wait(1200.0, u32::MAX), 60.0);
+        assert_eq!(next_publish_wait(30.0, 4), 30.0);
     }
 
     #[test]

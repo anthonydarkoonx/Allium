@@ -1537,7 +1537,7 @@ impl HiddenServiceDescriptor {
     }
 
     pub fn is_valid_at(&self, now: f64) -> bool {
-        self.not_before <= now && now <= self.not_after
+        self.not_before - crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW <= now && now <= self.not_after
     }
 
     /// Check the self-signature.
@@ -2610,5 +2610,14 @@ mod tests {
         let v3_c2s = hs_hkdf(&ikm, b"allium-hs-session-v3", b"client-to-service", 32);
         let (v4_c2s, _) = derive_session_keys(&shared, &intro);
         assert_ne!(v3_c2s.as_slice(), v4_c2s.as_slice());
+    }
+
+    #[test]
+    fn a_descriptor_may_start_a_little_ahead_of_this_clock_but_not_end_late() {
+        let d = HiddenServiceDescriptor::new(vec![0; 32], vec![0; 32], vec![], 1000.0, 2000.0);
+        let skew = crate::directory::MAX_DESCRIPTOR_CLOCK_SKEW;
+        assert!(d.is_valid_at(1000.0 - skew + 1.0));
+        assert!(!d.is_valid_at(1000.0 - skew - 1.0));
+        assert!(!d.is_valid_at(2001.0));
     }
 }
